@@ -1,0 +1,408 @@
+// App para Barbeiros — servidor único (Node.js puro, sem dependências).
+// Banco: SQLite embutido do Node (node:sqlite). Serve o frontend estático
+// em public/ e a API REST em /api.
+// Para rodar:  node server.js        (porta: env PORT, padrão 3000)
+// Variáveis de ambiente:
+//   PORT                    porta do servidor (padrão 3000)
+//   DATABASE_PATH           caminho do arquivo SQLite (padrão ./data/app.db)
+//   SEED_CARLIN_ACCESS_KEY  chave de acesso da barbearia Carlin, criada no
+//                           primeiro boot. Se não for definida, uma chave
+//                           aleatória é gerada e impressa no log do servidor.
+//                           Guarde-a: é a chave da área do profissional.
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PORT = Number(process.env.PORT || 3000);
+const DB_PATH = process.env.DATABASE_PATH || path.join(__dirname, 'data', 'app.db');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+const db = new DatabaseSync(DB_PATH);
+
+// ---------- Banco ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS barbers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  shop_name TEXT NOT NULL,
+  barber_name TEXT NOT NULL,
+  instagram TEXT NOT NULL,
+  access_key_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS services (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  barber_id INTEGER NOT NULL REFERENCES barbers(id),
+  name TEXT NOT NULL,
+  price_cents INTEGER NOT NULL,
+  duration_min INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+  barber_id INTEGER NOT NULL REFERENCES barbers(id),
+  weekday INTEGER NOT NULL, -- 0=domingo .. 6=sábado
+  open INTEGER NOT NULL,
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  PRIMARY KEY (barber_id, weekday)
+);
+CREATE TABLE IF NOT EXISTS bookings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  barber_id INTEGER NOT NULL REFERENCES barbers(id),
+  service_id INTEGER NOT NULL REFERENCES services(id),
+  client_name TEXT NOT NULL,
+  date TEXT NOT NULL,        -- YYYY-MM-DD
+  start_time TEXT NOT NULL,  -- HH:MM
+  end_time TEXT NOT NULL,    -- HH:MM
+  code TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'confirmada', -- confirmada | cancelada
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+
+function hashKey(key) {
+  return crypto.createHash('sha256').update(String(key)).digest('hex');
+}
+function randomKey() {
+  return crypto.randomBytes(4).toString('hex').toUpperCase(); // 8 caracteres
+}
+function genCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return code;
+}
+
+// Horários padrão: seg–qui 10:00–20:00, sex 09:30–20:00, sáb 08:30–18:00, dom fechado
+const DEFAULT_SCHEDULE = [
+  { weekday: 0, open: 0, start_time: '00:00', end_time: '00:00' },
+  { weekday: 1, open: 1, start_time: '10:00', end_time: '20:00' },
+  { weekday: 2, open: 1, start_time: '10:00', end_time: '20:00' },
+  { weekday: 3, open: 1, start_time: '10:00', end_time: '20:00' },
+  { weekday: 4, open: 1, start_time: '10:00', end_time: '20:00' },
+  { weekday: 5, open: 1, start_time: '09:30', end_time: '20:00' },
+  { weekday: 6, open: 1, start_time: '08:30', end_time: '18:00' },
+];
+
+function seedBarber(shop, barber, instagram, accessKey, services) {
+  const ins = db.prepare(
+    'INSERT INTO barbers (shop_name, barber_name, instagram, access_key_hash) VALUES (?, ?, ?, ?)'
+  );
+  const { lastInsertRowid } = ins.run(shop, barber, instagram, hashKey(accessKey));
+  const barberId = Number(lastInsertRowid);
+  const svc = db.prepare(
+    'INSERT INTO services (barber_id, name, price_cents, duration_min) VALUES (?, ?, ?, ?)'
+  );
+  for (const s of services) svc.run(barberId, s.name, s.price_cents, s.duration_min);
+  const sch = db.prepare(
+    'INSERT INTO schedules (barber_id, weekday, open, start_time, end_time) VALUES (?, ?, ?, ?, ?)'
+  );
+  for (const d of DEFAULT_SCHEDULE) sch.run(barberId, d.weekday, d.open, d.start_time, d.end_time);
+  return barberId;
+}
+
+// Semente: Carlin Barbearia é a primeira barbearia do app.
+if (db.prepare('SELECT COUNT(*) AS n FROM barbers').get().n === 0) {
+  const seedKey = process.env.SEED_CARLIN_ACCESS_KEY || randomKey();
+  const id = seedBarber('Carlin Barbearia', 'Carlos', 'carlosh_s.g', seedKey, [
+    { name: 'Degradê', price_cents: 4500, duration_min: 40 },
+    { name: 'Social', price_cents: 4500, duration_min: 20 },
+    { name: 'Barba', price_cents: 4000, duration_min: 20 },
+  ]);
+  console.log(`[seed] Carlin Barbearia criada (id=${id}).`);
+  console.log('[seed] Chave de acesso da Carlin (área do profissional): ' + seedKey);
+  console.log('[seed] Para fixar a chave, defina a variável SEED_CARLIN_ACCESS_KEY antes do primeiro boot.');
+}
+
+// ---------- Utilidades ----------
+function toMin(t) {
+  const [h, m] = t.split(':').map(Number);
+  return h * 60 + m;
+}
+function toTime(min) {
+  return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+}
+function todayStr(offsetDays = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+function weekdayOf(dateStr) {
+  return new Date(dateStr + 'T12:00:00').getDay();
+}
+function publicBarber(row) {
+  return {
+    id: row.id,
+    shop_name: row.shop_name,
+    barber_name: row.barber_name,
+    instagram: row.instagram,
+  };
+}
+function getServices(barberId) {
+  return db.prepare('SELECT id, name, price_cents, duration_min FROM services WHERE barber_id = ? ORDER BY id').all(barberId);
+}
+function getSchedule(barberId) {
+  return db.prepare('SELECT weekday, open, start_time, end_time FROM schedules WHERE barber_id = ? ORDER BY weekday').all(barberId);
+}
+function freeSlots(barberId, service, dateStr) {
+  const day = getSchedule(barberId).find((d) => d.weekday === weekdayOf(dateStr));
+  if (!day || !day.open) return [];
+  const open = toMin(day.start_time);
+  const close = toMin(day.end_time);
+  const dur = service.duration_min;
+  const taken = db
+    .prepare("SELECT start_time, end_time FROM bookings WHERE barber_id = ? AND date = ? AND status = 'confirmada'")
+    .all(barberId, dateStr)
+    .map((b) => [toMin(b.start_time), toMin(b.end_time)]);
+  const slots = [];
+  for (let s = open; s + dur <= close; s += 30) {
+    const e = s + dur;
+    const clash = taken.some(([ts, te]) => s < te && ts < e);
+    if (!clash) slots.push(toTime(s));
+  }
+  return slots;
+}
+function requireKey(req, barberId) {
+  const key = req.headers['x-access-key'];
+  if (!key) return false;
+  const row = db.prepare('SELECT access_key_hash FROM barbers WHERE id = ?').get(barberId);
+  return !!row && row.access_key_hash === hashKey(key);
+}
+
+// ---------- HTTP ----------
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => (data += c));
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try {
+        resolve(JSON.parse(data));
+      } catch (e) {
+        reject(new Error('JSON inválido'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
+
+    // ----- API -----
+    if (p.startsWith('/api/')) {
+      const body = req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE' ? await readBody(req) : {};
+
+      // Listar barbearias (diretório público)
+      if (req.method === 'GET' && p === '/api/barbers') {
+        const rows = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers ORDER BY shop_name').all();
+        const list = rows.map((b) => ({ ...publicBarber(b), services: getServices(b.id), schedule: getSchedule(b.id) }));
+        return sendJson(res, 200, { ok: true, barbers: list });
+      }
+
+      // Perfil público de uma barbearia
+      let m = p.match(/^\/api\/barbers\/(\d+)$/);
+      if (req.method === 'GET' && m) {
+        const row = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers WHERE id = ?').get(m[1]);
+        if (!row) return sendJson(res, 404, { ok: false, error: 'Barbearia não encontrada.' });
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id) } });
+      }
+
+      // Cadastrar barbearia
+      if (req.method === 'POST' && p === '/api/barbers') {
+        const { shop_name, barber_name, instagram, access_key } = body;
+        if (!shop_name || !barber_name || !instagram || !access_key || String(access_key).length < 4) {
+          return sendJson(res, 400, { ok: false, error: 'Preencha nome da barbearia, nome do barbeiro, Instagram e uma chave de acesso com pelo menos 4 caracteres.' });
+        }
+        const cleanIg = String(instagram).replace(/^@/, '').trim();
+        const id = seedBarber(String(shop_name).trim(), String(barber_name).trim(), cleanIg, String(access_key), []);
+        return sendJson(res, 201, { ok: true, barber_id: id });
+      }
+
+      // Login do barbeiro (área do profissional)
+      m = p.match(/^\/api\/barbers\/(\d+)\/login$/);
+      if (req.method === 'POST' && m) {
+        if (!requireKey(req, m[1]) && !(body.access_key && hashKey(body.access_key) === (db.prepare('SELECT access_key_hash FROM barbers WHERE id = ?').get(m[1]) || {}).access_key_hash)) {
+          return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        }
+        const row = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers WHERE id = ?').get(m[1]);
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id) } });
+      }
+
+      // Horários livres de um serviço num dia
+      m = p.match(/^\/api\/barbers\/(\d+)\/availability$/);
+      if (req.method === 'GET' && m) {
+        const serviceId = Number(url.searchParams.get('service_id'));
+        const dateStr = url.searchParams.get('date');
+        const service = db.prepare('SELECT * FROM services WHERE id = ? AND barber_id = ?').get(serviceId, m[1]);
+        if (!service) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || '')) return sendJson(res, 400, { ok: false, error: 'Data inválida.' });
+        if (dateStr < todayStr(0) || dateStr > todayStr(30)) return sendJson(res, 400, { ok: false, error: 'Escolha um dia entre hoje e 30 dias à frente.' });
+        return sendJson(res, 200, { ok: true, slots: freeSlots(Number(m[1]), service, dateStr) });
+      }
+
+      // Criar marcação
+      if (req.method === 'POST' && p === '/api/bookings') {
+        const { barber_id, service_id, date, start_time, client_name } = body;
+        const service = db.prepare('SELECT * FROM services WHERE id = ? AND barber_id = ?').get(service_id, barber_id);
+        if (!service) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        if (!client_name || !String(client_name).trim()) return sendJson(res, 400, { ok: false, error: 'Informe o nome do cliente.' });
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '') || date < todayStr(0) || date > todayStr(30)) {
+          return sendJson(res, 400, { ok: false, error: 'Escolha um dia entre hoje e 30 dias à frente.' });
+        }
+        const slots = freeSlots(Number(barber_id), service, date);
+        if (!slots.includes(start_time)) return sendJson(res, 409, { ok: false, error: 'Esse horário não está mais livre. Escolha outro.' });
+        const endTime = toTime(toMin(start_time) + service.duration_min);
+        let code = genCode();
+        for (let i = 0; i < 5; i++) {
+          try {
+            db.prepare(
+              'INSERT INTO bookings (barber_id, service_id, client_name, date, start_time, end_time, code) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            ).run(barber_id, service_id, String(client_name).trim(), date, start_time, endTime, code);
+            break;
+          } catch (e) {
+            code = genCode();
+          }
+        }
+        const barber = db.prepare('SELECT instagram, shop_name FROM barbers WHERE id = ?').get(barber_id);
+        return sendJson(res, 201, {
+          ok: true,
+          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: service.name },
+          barber: { instagram: barber.instagram, shop_name: barber.shop_name },
+        });
+      }
+
+      // Buscar marcação pelo código
+      m = p.match(/^\/api\/bookings\/([A-Z0-9]+)$/);
+      if (req.method === 'GET' && m) {
+        const b = db
+          .prepare(
+            `SELECT bk.*, s.name AS service_name, s.price_cents, br.shop_name, br.barber_name, br.instagram
+             FROM bookings bk JOIN services s ON s.id = bk.service_id
+             JOIN barbers br ON br.id = bk.barber_id WHERE bk.code = ?`
+          )
+          .get(m[1].toUpperCase());
+        if (!b) return sendJson(res, 404, { ok: false, error: 'Nenhuma marcação encontrada com esse código.' });
+        return sendJson(res, 200, { ok: true, booking: b });
+      }
+
+      // Cancelar marcação pelo código
+      if (req.method === 'DELETE' && m) {
+        const r = db.prepare("UPDATE bookings SET status = 'cancelada' WHERE code = ? AND status = 'confirmada'").run(m[1].toUpperCase());
+        if (r.changes === 0) return sendJson(res, 404, { ok: false, error: 'Marcação não encontrada ou já cancelada.' });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // ----- Área do profissional (precisa da chave no header X-Access-Key) -----
+      const proMatch = p.match(/^\/api\/barbers\/(\d+)\/(agenda|services|schedule|profile|change-key)$/);
+      if (proMatch) {
+        const barberId = Number(proMatch[1]);
+        const action = proMatch[2];
+        if (!requireKey(req, barberId)) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+
+        if (req.method === 'GET' && action === 'agenda') {
+          const from = url.searchParams.get('from') || todayStr(0);
+          const rows = db
+            .prepare(
+              `SELECT bk.*, s.name AS service_name FROM bookings bk
+               JOIN services s ON s.id = bk.service_id
+               WHERE bk.barber_id = ? AND bk.date >= ? ORDER BY bk.date, bk.start_time`
+            )
+            .all(barberId, from);
+          return sendJson(res, 200, { ok: true, bookings: rows });
+        }
+        if (req.method === 'POST' && action === 'services') {
+          const { name, price_cents, duration_min } = body;
+          if (!name || !(price_cents >= 0) || !(duration_min >= 5)) return sendJson(res, 400, { ok: false, error: 'Informe nome, preço e duração do serviço.' });
+          const r = db.prepare('INSERT INTO services (barber_id, name, price_cents, duration_min) VALUES (?, ?, ?, ?)').run(barberId, name, price_cents, duration_min);
+          return sendJson(res, 201, { ok: true, service_id: Number(r.lastInsertRowid) });
+        }
+        if (req.method === 'PUT' && action === 'schedule') {
+          const days = body.days;
+          if (!Array.isArray(days) || days.length !== 7) return sendJson(res, 400, { ok: false, error: 'Envie os 7 dias da semana.' });
+          const upd = db.prepare('UPDATE schedules SET open = ?, start_time = ?, end_time = ? WHERE barber_id = ? AND weekday = ?');
+          for (const d of days) upd.run(d.open ? 1 : 0, d.start_time, d.end_time, barberId, d.weekday);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'PUT' && action === 'profile') {
+          const { shop_name, barber_name, instagram } = body;
+          db.prepare('UPDATE barbers SET shop_name = ?, barber_name = ?, instagram = ? WHERE id = ?').run(
+            shop_name, barber_name, String(instagram || '').replace(/^@/, ''), barberId
+          );
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'POST' && action === 'change-key') {
+          const { new_access_key } = body;
+          if (!new_access_key || String(new_access_key).length < 4) return sendJson(res, 400, { ok: false, error: 'A nova chave precisa ter pelo menos 4 caracteres.' });
+          db.prepare('UPDATE barbers SET access_key_hash = ? WHERE id = ?').run(hashKey(new_access_key), barberId);
+          return sendJson(res, 200, { ok: true });
+        }
+        return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+      }
+
+      // Serviços: editar / excluir (área do profissional)
+      m = p.match(/^\/api\/services\/(\d+)$/);
+      if (m) {
+        const svc = db.prepare('SELECT * FROM services WHERE id = ?').get(m[1]);
+        if (!svc) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        if (!requireKey(req, svc.barber_id)) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        if (req.method === 'PUT') {
+          const { name, price_cents, duration_min } = body;
+          db.prepare('UPDATE services SET name = ?, price_cents = ?, duration_min = ? WHERE id = ?').run(name, price_cents, duration_min, m[1]);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'DELETE') {
+          db.prepare('DELETE FROM services WHERE id = ?').run(m[1]);
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      // Cancelar marcação pela agenda do barbeiro
+      m = p.match(/^\/api\/barbers\/(\d+)\/bookings\/(\d+)\/cancel$/);
+      if (req.method === 'POST' && m) {
+        if (!requireKey(req, m[1])) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        db.prepare("UPDATE bookings SET status = 'cancelada' WHERE id = ? AND barber_id = ?").run(m[2], m[1]);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      return sendJson(res, 404, { ok: false, error: 'Rota da API não encontrada.' });
+    }
+
+    // ----- Arquivos estáticos -----
+    let filePath = p === '/' ? '/index.html' : p;
+    filePath = path.normalize(path.join(PUBLIC_DIR, filePath));
+    if (!filePath.startsWith(PUBLIC_DIR)) return sendJson(res, 403, { ok: false, error: 'Acesso negado.' });
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) filePath = path.join(PUBLIC_DIR, 'index.html');
+    const ext = path.extname(filePath);
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    fs.createReadStream(filePath).pipe(res);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Erro interno do servidor.' });
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`App para Barbeiros rodando em http://localhost:${PORT}`);
+});

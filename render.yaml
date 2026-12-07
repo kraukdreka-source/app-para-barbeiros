@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: app-para-barbeiros
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: SEED_CARLIN_ACCESS_KEY
+        sync: false

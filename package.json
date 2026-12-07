@@ -1,0 +1,1 @@
+{"description":"App de agendamento para qualquer barbeiro usar: cadastro de barbearia, serviços, horários e marcações de clientes.","engines":{"node":">=22"},"license":"MIT","main":"server.js","name":"app-para-barbeiros","scripts":{"start":"node server.js"},"type":"commonjs","version":"1.0.0"}
