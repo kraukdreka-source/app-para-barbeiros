@@ -5,6 +5,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 
 const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const WEEKDAYS_FULL = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
+const PAY_METHODS = { pix: 'Pix', dinheiro: 'Dinheiro', debito: 'Débito', credito: 'Crédito' };
 
 function fmtBRL(cents) {
   return (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -304,6 +305,7 @@ async function openPro() {
     $('#pro-barber').textContent = `${b.barber_name} · @${b.instagram}`;
     window._pro = b;
     renderAgenda();
+    renderCash();
     renderProServices();
     renderProSchedule();
     renderProProfile();
@@ -333,9 +335,10 @@ $('#pro-tabs').addEventListener('click', (e) => {
   const tab = e.target.closest('[data-tab]');
   if (!tab) return;
   $$('#pro-tabs .tab').forEach((t) => t.classList.toggle('selected', t === tab));
-  ['agenda', 'services', 'schedule', 'profile'].forEach((t) =>
+  ['agenda', 'cash', 'services', 'schedule', 'profile'].forEach((t) =>
     $(`#pro-${t}`).classList.toggle('hidden', t !== tab.dataset.tab)
   );
+  if (tab.dataset.tab === 'cash') renderCash();
 });
 
 async function renderAgenda() {
@@ -353,7 +356,14 @@ async function renderAgenda() {
         <td>${b.start_time}</td><td>${esc(b.client_name)}</td><td>${esc(b.service_name)}${(b.quantity || 1) > 1 ? ` × ${b.quantity}` : ''}</td>
         <td>${b.payment_status === 'pago' ? '<span class="badge">Pago</span>' : b.payment_status === 'aguardando_pix' ? '<span class="badge" style="background:#c8ff00;color:#0a0a0a">Aguardando Pix</span>' : '—'}</td>
         <td>${b.code}</td>
-        <td>${b.status === 'confirmada' ? `${b.payment_status === 'aguardando_pix' ? `<button class="ghost small" data-pay="${b.id}">Confirmar pagamento</button> ` : ''}<button class="ghost small" data-cancel="${b.id}">Cancelar</button>` : 'Cancelada'}</td>
+        <td>${b.status === 'confirmada' ? (b.payment_status === 'pago' ? `<span class="badge">Pago · ${PAY_METHODS[b.payment_method] || ''}</span> ` : `
+          <select data-method="${b.id}" style="width:auto;padding:4px">
+            <option value="pix" ${b.payment_method === 'pix' || b.payment_status === 'aguardando_pix' ? 'selected' : ''}>Pix</option>
+            <option value="dinheiro" ${b.payment_method === 'dinheiro' ? 'selected' : ''}>Dinheiro</option>
+            <option value="debito" ${b.payment_method === 'debito' ? 'selected' : ''}>Débito</option>
+            <option value="credito" ${b.payment_method === 'credito' ? 'selected' : ''}>Crédito</option>
+          </select>
+          <button class="ghost small" data-pay="${b.id}">Recebido</button> `) + `<button class="ghost small" data-cancel="${b.id}">Cancelar</button>` : 'Cancelada'}</td>
       </tr>`).join('')}</table>`).join('');
     el.querySelectorAll('[data-cancel]').forEach((btn) =>
       btn.addEventListener('click', async () => {
@@ -363,11 +373,88 @@ async function renderAgenda() {
     );
     el.querySelectorAll('[data-pay]').forEach((btn) =>
       btn.addEventListener('click', async () => {
-        if (!confirm('Confirmar que o Pix caiu na sua conta?')) return;
-        await api(`/api/barbers/${s.barber_id}/bookings/${btn.dataset.pay}/pay`, { method: 'POST', headers: proHeaders() });
+        const method = $(`[data-method="${btn.dataset.pay}"]`)?.value || 'pix';
+        if (!confirm(`Confirmar que recebeu via ${PAY_METHODS[method]}?`)) return;
+        await api(`/api/barbers/${s.barber_id}/bookings/${btn.dataset.pay}/pay`, { method: 'POST', headers: proHeaders(), body: JSON.stringify({ payment_method: method }) });
         renderAgenda();
       })
     );
+    el.querySelectorAll('[data-method]').forEach((sel) =>
+      sel.addEventListener('change', async () => {
+        await api(`/api/barbers/${s.barber_id}/bookings/${sel.dataset.method}/payment-method`, { method: 'POST', headers: proHeaders(), body: JSON.stringify({ payment_method: sel.value }) });
+      })
+    );
+  } catch (e) {
+    el.innerHTML = `<p style="color:#ff6b6b">${esc(e.message)}</p>`;
+  }
+}
+// ---------- Caixa: uma caixinha por profissional ----------
+// Soma todos os cortes/serviços do período, por forma de pagamento
+// (Pix, dinheiro, débito, crédito) e divide 50% barbeiro / 50% patrão.
+function weekStartISO() {
+  const d = new Date();
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // segunda-feira desta semana
+  return d.toISOString().slice(0, 10);
+}
+function weekEndISO() {
+  const d = new Date();
+  d.setDate(d.getDate() + (6 - ((d.getDay() + 6) % 7))); // sábado desta semana
+  return d.toISOString().slice(0, 10);
+}
+async function renderCash(from, to) {
+  const el = $('#pro-cash');
+  const s = session.get();
+  const b = window._pro;
+  from = from || weekStartISO();
+  to = to || weekEndISO();
+  try {
+    const { cash } = await api(`/api/barbers/${s.barber_id}/cash?from=${from}&to=${to}`, { headers: proHeaders() });
+    const { closings } = await api(`/api/barbers/${s.barber_id}/cash/closings`, { headers: proHeaders() });
+    const m = cash.by_method || {};
+    const svcRows = Object.entries(cash.by_service || {}).map(([name, v]) => `<tr><td>${esc(name)}</td><td>${v.count}</td><td>${fmtBRL(v.total_cents)}</td></tr>`).join('');
+    el.innerHTML = `
+      <h3>Caixa — ${esc(b.barber_name)}</h3>
+      <p class="muted">Soma todos os cortes e serviços confirmados no período. Cancelados não entram. O rateio é 50% para você e 50% para o patrão.</p>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        <label style="flex:1">De <input type="date" id="cash-from" value="${from}"></label>
+        <label style="flex:1">Até <input type="date" id="cash-to" value="${to}"></label>
+      </div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin:10px 0">
+        <button class="ghost small" id="cash-week">Esta semana</button>
+        <button class="ghost small" id="cash-month">Este mês</button>
+        <button class="ghost small" id="cash-all">Tudo</button>
+        <button id="cash-refresh">Ver caixa</button>
+      </div>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        <div class="card" style="flex:1;min-width:140px"><p class="muted">Total bruto</p><h3>${fmtBRL(cash.total_cents)}</h3><p class="muted">${cash.bookings_count} marcações · ${cash.cuts_count} cortes</p></div>
+        <div class="card" style="flex:1;min-width:140px"><p class="muted">Seus 50%</p><h3>${fmtBRL(cash.barber_cents)}</h3><p class="muted">Pix: ${esc(b.pix_key || 'cadastre no Perfil')}</p></div>
+        <div class="card" style="flex:1;min-width:140px"><p class="muted">Patrão 50%</p><h3>${fmtBRL(cash.owner_cents)}</h3><p class="muted">${esc(b.owner_name || 'Patrão')} · Pix: ${esc(b.owner_pix_key || 'cadastre no Perfil')}</p></div>
+      </div>
+      <h3 style="margin-top:18px">Por forma de pagamento</h3>
+      <table><tr><th>Pagamento</th><th>Total</th></tr>
+        ${Object.keys(PAY_METHODS).map((k) => `<tr><td>${PAY_METHODS[k]}</td><td>${fmtBRL(m[k] || 0)}</td></tr>`).join('')}
+      </table>
+      <p class="muted">Recebido: ${fmtBRL(cash.received_cents)} · A receber: ${fmtBRL(cash.pending_cents)}</p>
+      <h3 style="margin-top:18px">Por serviço</h3>
+      ${svcRows ? `<table><tr><th>Serviço</th><th>Qtd.</th><th>Total</th></tr>${svcRows}</table>` : '<p class="muted">Nada no período.</p>'}
+      <h3 style="margin-top:18px">Cortes do período</h3>
+      ${cash.bookings.length ? `<table><tr><th>Data</th><th>Cliente</th><th>Serviço</th><th>Pagamento</th><th>Valor</th></tr>
+        ${cash.bookings.map((bk) => `<tr><td>${fmtDateBR(bk.date)}</td><td>${esc(bk.client_name)}</td><td>${esc(bk.service_name)}${bk.quantity > 1 ? ` × ${bk.quantity}` : ''}</td><td>${bk.payment_method ? PAY_METHODS[bk.payment_method] : '—'}${bk.payment_status === 'pago' ? ' ✓' : ''}</td><td>${fmtBRL(bk.price_cents)}</td></tr>`).join('')}</table>` : '<p class="muted">Nenhum corte confirmado no período.</p>'}
+      <div style="height:14px"></div>
+      <button id="btn-close-cash">Fechar caixa (${fmtDateBR(from)} a ${fmtDateBR(to)})</button>
+      <p class="muted">Fechar o caixa grava esse período com os valores acima, para você conferir depois. Não apaga nada.</p>
+      <h3 style="margin-top:18px">Fechamentos anteriores</h3>
+      ${closings.length ? closings.map((c) => `<div class="row" style="margin:6px 0"><span>${fmtDateBR(c.period_start)} a ${fmtDateBR(c.period_end)} · ${c.bookings_count} marcações · total ${fmtBRL(c.total_cents)} · você ${fmtBRL(c.barber_cents)} · patrão ${fmtBRL(c.owner_cents)}</span></div>`).join('') : '<p class="muted">Nenhum fechamento ainda.</p>'}`;
+    $('#cash-refresh').addEventListener('click', () => renderCash($('#cash-from').value, $('#cash-to').value));
+    $('#cash-week').addEventListener('click', () => renderCash(weekStartISO(), weekEndISO()));
+    $('#cash-month').addEventListener('click', () => renderCash(new Date().toISOString().slice(0, 8) + '01', dateISO(0)));
+    $('#cash-all').addEventListener('click', () => renderCash('2026-01-01', dateISO(0)));
+    $('#btn-close-cash').addEventListener('click', async () => {
+      if (!confirm(`Fechar o caixa de ${fmtDateBR(from)} a ${fmtDateBR(to)}? Total ${fmtBRL(cash.total_cents)} — você ${fmtBRL(cash.barber_cents)}, patrão ${fmtBRL(cash.owner_cents)}.`)) return;
+      await api(`/api/barbers/${s.barber_id}/cash/close`, { method: 'POST', headers: proHeaders(), body: JSON.stringify({ period_start: from, period_end: to }) });
+      alert('Caixa fechado.');
+      renderCash(from, to);
+    });
   } catch (e) {
     el.innerHTML = `<p style="color:#ff6b6b">${esc(e.message)}</p>`;
   }
@@ -460,6 +547,10 @@ function renderProProfile() {
     <label>Instagram (sem @)</label><input id="prof-ig" value="${esc(b.instagram)}">
     <label>Chave Pix (para receber pagamento)</label><input id="prof-pix" value="${esc(b.pix_key || '')}" placeholder="Ex.: telefone, e-mail ou chave aleatória">
     <p class="muted">Se preencher, o cliente vê sua chave Pix e o código copia e cola depois de marcar — e você confirma o pagamento na mão quando o dinheiro cair. Use de preferência telefone, e-mail ou chave aleatória; evite CPF.</p>
+    <h3>Patrão (dono da barbearia) — para o rateio 50/50 do caixa</h3>
+    <label>Nome do patrão</label><input id="prof-owner-name" value="${esc(b.owner_name || '')}" placeholder="Ex.: nome do dono">
+    <label>Chave Pix do patrão</label><input id="prof-owner-pix" value="${esc(b.owner_pix_key || '')}" placeholder="Pix do patrão para receber os 50% dele">
+    <p class="muted">No fechamento do caixa, metade do total vai para você e metade para o patrão, na chave Pix dele.</p>
     <div style="height:10px"></div>
     <button id="btn-save-prof">Salvar perfil</button>
     <h3>Trocar chave de acesso</h3>
@@ -470,7 +561,7 @@ function renderProProfile() {
     const s = session.get();
     await api(`/api/barbers/${s.barber_id}/profile`, {
       method: 'PUT', headers: proHeaders(),
-      body: JSON.stringify({ shop_name: $('#prof-shop').value.trim(), barber_name: $('#prof-barber').value.trim(), instagram: $('#prof-ig').value.trim(), pix_key: $('#prof-pix').value.trim() }),
+      body: JSON.stringify({ shop_name: $('#prof-shop').value.trim(), barber_name: $('#prof-barber').value.trim(), instagram: $('#prof-ig').value.trim(), pix_key: $('#prof-pix').value.trim(), owner_name: $('#prof-owner-name').value.trim(), owner_pix_key: $('#prof-owner-pix').value.trim() }),
     });
     await refreshPro();
     alert('Perfil salvo.');
@@ -488,6 +579,7 @@ async function refreshPro() {
   const data = await api(`/api/barbers/${s.barber_id}/login`, { method: 'POST', headers: proHeaders(), body: JSON.stringify({}) });
   window._pro = data.barber;
   renderAgenda();
+  renderCash();
   renderProServices();
   renderProSchedule();
   renderProProfile();
