@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>App para Barbeiros — Agende seu horário</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>✂️ App para <span>Barbeiros</span></h1>
+    <div class="tag">Escolha o barbeiro, marque o horário e confirme no app.</div>
+  </div>
+  <div class="row" style="flex:0">
+    <button class="ghost small" id="btn-my-booking">Minha marcação</button>
+    <button class="ghost small" id="btn-pro">Sou barbeiro</button>
+  </div>
+</header>
+
+<main id="app">
+  <!-- Tela: diretório -->
+  <section id="view-home">
+    <div class="card">
+      <h2>Barbearias cadastradas</h2>
+      <p class="muted">Toque numa barbearia para ver os serviços e agendar.</p>
+      <div id="barber-list"><p class="muted">Carregando…</p></div>
+    </div>
+    <div class="card">
+      <h2>Você é barbeiro?</h2>
+      <p class="muted">Cadastre sua barbearia grátis: serviços, preços, horários e sua própria área do profissional com chave de acesso.</p>
+      <button id="btn-register" style="margin-top:10px">Cadastrar minha barbearia</button>
+    </div>
+  </section>
+
+  <!-- Tela: agendar -->
+  <section id="view-book" class="hidden">
+    <div class="topbar"><button class="ghost small" data-back>← Voltar</button></div>
+    <div class="card">
+      <h2 id="book-shop"></h2>
+      <p class="muted" id="book-barber"></p>
+      <h3>1. Escolha o serviço</h3>
+      <div id="book-services" class="chips"></div>
+      <h3>2. Escolha o dia</h3>
+      <div id="book-days" class="daygrid"></div>
+      <h3>3. Escolha o horário</h3>
+      <div id="book-slots" class="slots"><p class="muted">Escolha um serviço e um dia.</p></div>
+      <h3>4. Seu nome</h3>
+      <label for="client-name">Nome do cliente</label>
+      <input id="client-name" placeholder="Ex.: Lucas Silva" autocomplete="name">
+      <div style="height:12px"></div>
+      <button id="btn-confirm">Confirmar marcação</button>
+      <p class="muted" id="book-error" style="margin-top:8px;color:#ff6b6b"></p>
+    </div>
+  </section>
+
+  <!-- Tela: confirmação -->
+  <section id="view-confirm" class="hidden">
+    <div class="card">
+      <h2>✅ Horário confirmado!</h2>
+      <p class="muted">Guarde o código — é com ele que você consulta ou cancela a marcação.</p>
+      <div class="code" id="confirm-code"></div>
+      <p id="confirm-details" class="muted"></p>
+      <h3>Avise o barbeiro no Direct</h3>
+      <p class="muted">Copie a mensagem e envie no Instagram do barbeiro:</p>
+      <div class="notice" id="confirm-message"></div>
+      <div class="row">
+        <button id="btn-copy">Copiar mensagem</button>
+        <button class="ghost" id="btn-direct">Abrir o Direct</button>
+      </div>
+      <div style="height:10px"></div>
+      <button class="ghost" data-back>Voltar ao início</button>
+    </div>
+  </section>
+
+  <!-- Tela: minha marcação -->
+  <section id="view-mine" class="hidden">
+    <div class="topbar"><button class="ghost small" data-back>← Voltar</button></div>
+    <div class="card">
+      <h2>Minha marcação</h2>
+      <label for="lookup-code">Código da marcação</label>
+      <input id="lookup-code" placeholder="Ex.: 5T3U7P" style="text-transform:uppercase">
+      <div style="height:12px"></div>
+      <button id="btn-lookup">Buscar</button>
+      <div id="lookup-result" style="margin-top:12px"></div>
+    </div>
+  </section>
+
+  <!-- Tela: cadastro de barbeiro -->
+  <section id="view-register" class="hidden">
+    <div class="topbar"><button class="ghost small" data-back>← Voltar</button></div>
+    <div class="card">
+      <h2>Cadastrar minha barbearia</h2>
+      <p class="muted">Depois do cadastro você adiciona serviços e ajusta os horários na área do profissional.</p>
+      <label for="reg-shop">Nome da barbearia</label>
+      <input id="reg-shop" placeholder="Ex.: Carlin Barbearia">
+      <label for="reg-barber">Seu nome</label>
+      <input id="reg-barber" placeholder="Ex.: Carlos">
+      <label for="reg-ig">Instagram (sem @)</label>
+      <input id="reg-ig" placeholder="Ex.: carlosh_s.g">
+      <label for="reg-key">Crie sua chave de acesso</label>
+      <input id="reg-key" type="password" placeholder="Mínimo 4 caracteres — guarde bem">
+      <p class="muted">Essa chave abre a sua área do profissional. Só você deve saber ela.</p>
+      <div style="height:12px"></div>
+      <button id="btn-do-register">Criar minha barbearia</button>
+      <p class="muted" id="reg-error" style="margin-top:8px;color:#ff6b6b"></p>
+    </div>
+  </section>
+
+  <!-- Tela: login do profissional -->
+  <section id="view-login" class="hidden">
+    <div class="topbar"><button class="ghost small" data-back>← Voltar</button></div>
+    <div class="card">
+      <h2>Área do barbeiro</h2>
+      <label for="login-barber">Sua barbearia</label>
+      <select id="login-barber"></select>
+      <label for="login-key">Chave de acesso</label>
+      <input id="login-key" type="password" placeholder="Sua chave de acesso">
+      <div style="height:12px"></div>
+      <button id="btn-do-login">Entrar</button>
+      <p class="muted" id="login-error" style="margin-top:8px;color:#ff6b6b"></p>
+    </div>
+  </section>
+
+  <!-- Tela: área do profissional -->
+  <section id="view-pro" class="hidden">
+    <div class="topbar">
+      <button class="ghost small" data-back>← Sair</button>
+      <button class="ghost small" id="btn-logout">Encerrar sessão</button>
+    </div>
+    <div class="card">
+      <h2 id="pro-shop"></h2>
+      <p class="muted" id="pro-barber"></p>
+      <div class="tabs" id="pro-tabs">
+        <button class="tab selected" data-tab="agenda">Agenda</button>
+        <button class="tab" data-tab="services">Serviços</button>
+        <button class="tab" data-tab="schedule">Horários</button>
+        <button class="tab" data-tab="profile">Perfil</button>
+      </div>
+      <div id="pro-agenda"></div>
+      <div id="pro-services" class="hidden"></div>
+      <div id="pro-schedule" class="hidden"></div>
+      <div id="pro-profile" class="hidden"></div>
+    </div>
+  </section>
+</main>
+
+<footer>App para Barbeiros — agendamento simples para qualquer barbearia.</footer>
+<script src="/config.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
