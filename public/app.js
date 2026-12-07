@@ -205,6 +205,15 @@ $('#btn-confirm').addEventListener('click', async () => {
     if (data.pix) {
       pixBox.classList.remove('hidden');
       $('#confirm-pix-amount').textContent = `Total a pagar: ${fmtBRL(data.pix.amount_cents)}`;
+      // QR gerado na hora, com o valor exato dos serviços escolhidos (e da quantidade).
+      try {
+        const qr = qrcode(0, 'M');
+        qr.addData(data.pix.copy_paste);
+        qr.make();
+        $('#confirm-pix-qr').innerHTML = qr.createImgTag(5, 8);
+      } catch (e) {
+        $('#confirm-pix-qr').innerHTML = '<p class="muted">Não consegui gerar o QR — use o código copia e cola abaixo.</p>';
+      }
       $('#confirm-pix-key').textContent = data.pix.key;
       $('#confirm-pix-code').textContent = data.pix.copy_paste;
       $('#btn-copy-pix').onclick = async () => {
