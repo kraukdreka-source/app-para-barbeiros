@@ -74,6 +74,11 @@ CREATE TABLE IF NOT EXISTS booking_services (
   PRIMARY KEY (booking_id, service_id)
 );
 `);
+// Migração: quantidade de clientes por marcação (1 a 4). Bancos antigos não têm a coluna.
+try { db.exec('ALTER TABLE bookings ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1'); } catch { /* coluna já existe */ }
+// Migração Pix: chave Pix do barbeiro e status de pagamento da marcação.
+try { db.exec('ALTER TABLE barbers ADD COLUMN pix_key TEXT'); } catch { /* coluna já existe */ }
+try { db.exec("ALTER TABLE bookings ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'sem_pix'"); } catch { /* coluna já existe */ }
 
 function hashKey(key) {
   return crypto.createHash('sha256').update(String(key)).digest('hex');
@@ -146,6 +151,39 @@ function toMin(t) {
 }
 function toTime(min) {
   return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+}
+// ---------- Pix (código copia e cola, padrão BR Code / EMV) ----------
+// Gera o código Pix copia e cola a partir da chave, nome, cidade, valor e txid.
+// Sem dependência externa: CRC16-CCITT (0xFFFF, polinômio 0x1021).
+function pixCrc16(payload) {
+  let crc = 0xffff;
+  for (let i = 0; i < payload.length; i++) {
+    crc ^= payload.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function pixField(id, value) {
+  return id + String(value.length).padStart(2, '0') + value;
+}
+function pixNoAccents(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9 ]/g, '').trim().slice(0, 25) || 'Barbearia';
+}
+function pixPayload(key, name, city, amountCents, txid) {
+  const amount = (amountCents / 100).toFixed(2);
+  const gui = pixField('00', 'br.gov.bcb.pix') + pixField('01', String(key).trim());
+  let p = '';
+  p += pixField('00', '01');
+  p += pixField('26', gui);
+  p += pixField('52', '0000');
+  p += pixField('53', '986');
+  p += pixField('54', amount);
+  p += pixField('58', 'BR');
+  p += pixField('59', pixNoAccents(name));
+  p += pixField('60', pixNoAccents(city).slice(0, 15));
+  p += pixField('62', pixField('05', String(txid || '***').replace(/[^A-Za-z0-9]/g, '').slice(0, 25) || '***'));
+  p += '6304';
+  return p + pixCrc16(p);
 }
 function todayStr(offsetDays = 0) {
   const d = new Date();
@@ -296,15 +334,17 @@ const server = http.createServer(async (req, res) => {
         if (!requireKey(req, m[1]) && !(body.access_key && hashKey(body.access_key) === (db.prepare('SELECT access_key_hash FROM barbers WHERE id = ?').get(m[1]) || {}).access_key_hash)) {
           return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
         }
-        const row = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers WHERE id = ?').get(m[1]);
-        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
+        const row = db.prepare('SELECT id, shop_name, barber_name, instagram, pix_key FROM barbers WHERE id = ?').get(m[1]);
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), pix_key: row.pix_key || '', services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
       }
 
       // Horários livres de um serviço num dia — aceita 1 ou vários serviços
       // (service_id=1 ou service_ids=1,3,6). A duração total é a soma dos serviços.
+      // quantity = quantos clientes (ex.: casal, 2 cortes): tempo e preço multiplicam.
       m = p.match(/^\/api\/barbers\/(\d+)\/availability$/);
       if (req.method === 'GET' && m) {
         const dateStr = url.searchParams.get('date');
+        const quantity = Math.min(4, Math.max(1, Number(url.searchParams.get('quantity')) || 1));
         const idsParam = url.searchParams.get('service_ids');
         const ids = idsParam
           ? idsParam.split(',').map((x) => Number(x)).filter((n) => Number.isFinite(n))
@@ -313,16 +353,18 @@ const server = http.createServer(async (req, res) => {
         const placeholders = ids.map(() => '?').join(',');
         const services = db.prepare(`SELECT * FROM services WHERE id IN (${placeholders}) AND barber_id = ?`).all(...ids, m[1]);
         if (!services.length || services.length !== ids.length) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
-        const totalDuration = services.reduce((a, s) => a + s.duration_min, 0);
-        const totalPrice = services.reduce((a, s) => a + s.price_cents, 0);
+        const totalDuration = services.reduce((a, s) => a + s.duration_min, 0) * quantity;
+        const totalPrice = services.reduce((a, s) => a + s.price_cents, 0) * quantity;
         if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || '')) return sendJson(res, 400, { ok: false, error: 'Data inválida.' });
         if (dateStr < todayStr(0) || dateStr > todayStr(30)) return sendJson(res, 400, { ok: false, error: 'Escolha um dia entre hoje e 30 dias à frente.' });
-        return sendJson(res, 200, { ok: true, slots: freeSlots(Number(m[1]), { duration_min: totalDuration }, dateStr), total_duration_min: totalDuration, total_price_cents: totalPrice, services });
+        return sendJson(res, 200, { ok: true, slots: freeSlots(Number(m[1]), { duration_min: totalDuration }, dateStr), total_duration_min: totalDuration, total_price_cents: totalPrice, quantity, services });
       }
 
       // Criar marcação — aceita 1 serviço (service_id) ou vários (service_ids: [1,3,6])
+      // quantity = quantos clientes (ex.: casal, 2 cortes): tempo e preço multiplicam.
       if (req.method === 'POST' && p === '/api/bookings') {
         const { barber_id, service_id, service_ids, date, start_time, client_name } = body;
+        const quantity = Math.min(4, Math.max(1, Number(body.quantity) || 1));
         const ids = Array.isArray(service_ids) && service_ids.length
           ? service_ids.map((x) => Number(x)).filter((n) => Number.isFinite(n))
           : [Number(service_id)];
@@ -332,8 +374,8 @@ const server = http.createServer(async (req, res) => {
         if (!services.length || services.length !== ids.length) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
         // Mantém a ordem escolhida pelo cliente
         const ordered = ids.map((id) => services.find((s) => s.id === id));
-        const totalDuration = ordered.reduce((a, s) => a + s.duration_min, 0);
-        const totalPrice = ordered.reduce((a, s) => a + s.price_cents, 0);
+        const totalDuration = ordered.reduce((a, s) => a + s.duration_min, 0) * quantity;
+        const totalPrice = ordered.reduce((a, s) => a + s.price_cents, 0) * quantity;
         const serviceNames = ordered.map((s) => s.name).join(' + ');
         if (!client_name || !String(client_name).trim()) return sendJson(res, 400, { ok: false, error: 'Informe o nome do cliente.' });
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '') || date < todayStr(0) || date > todayStr(30)) {
@@ -344,11 +386,13 @@ const server = http.createServer(async (req, res) => {
         const endTime = toTime(toMin(start_time) + totalDuration);
         let code = genCode();
         let bookingId = null;
+        const barberRow = db.prepare('SELECT instagram, shop_name, pix_key FROM barbers WHERE id = ?').get(barber_id);
+        const paymentStatus = barberRow && barberRow.pix_key ? 'aguardando_pix' : 'sem_pix';
         for (let i = 0; i < 5; i++) {
           try {
             const r = db.prepare(
-              'INSERT INTO bookings (barber_id, service_id, client_name, date, start_time, end_time, code) VALUES (?, ?, ?, ?, ?, ?, ?)'
-            ).run(barber_id, ordered[0].id, String(client_name).trim(), date, start_time, endTime, code);
+              'INSERT INTO bookings (barber_id, service_id, client_name, date, start_time, end_time, code, quantity, payment_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            ).run(barber_id, ordered[0].id, String(client_name).trim(), date, start_time, endTime, code, quantity, paymentStatus);
             bookingId = Number(r.lastInsertRowid);
             break;
           } catch (e) {
@@ -358,11 +402,22 @@ const server = http.createServer(async (req, res) => {
         if (!bookingId) return sendJson(res, 500, { ok: false, error: 'Não consegui criar a marcação. Tente de novo.' });
         const linkStmt = db.prepare('INSERT INTO booking_services (booking_id, service_id) VALUES (?, ?)');
         for (const s of ordered) linkStmt.run(bookingId, s.id);
-        const barber = db.prepare('SELECT instagram, shop_name FROM barbers WHERE id = ?').get(barber_id);
+        const barber = barberRow;
+        // Pix simples: se o barbeiro cadastrou chave Pix, gera o código copia e cola.
+        // O barbeiro confirma o pagamento na mão, vendo o dinheiro cair no banco.
+        let pix = null;
+        if (barber && barber.pix_key) {
+          pix = {
+            key: barber.pix_key,
+            amount_cents: totalPrice,
+            copy_paste: pixPayload(barber.pix_key, barber.shop_name, 'Maringa', totalPrice, code),
+          };
+        }
         return sendJson(res, 201, {
           ok: true,
-          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: serviceNames, services: ordered, total_duration_min: totalDuration, total_price_cents: totalPrice },
+          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: serviceNames, services: ordered, total_duration_min: totalDuration, total_price_cents: totalPrice, quantity, payment_status: paymentStatus },
           barber: { instagram: barber.instagram, shop_name: barber.shop_name },
+          pix,
         });
       }
 
@@ -381,7 +436,7 @@ const server = http.createServer(async (req, res) => {
         if (svcs.length) {
           b.services = svcs;
           b.service_name = svcs.map((s) => s.name).join(' + ');
-          b.price_cents = svcs.reduce((a, s) => a + s.price_cents, 0);
+          b.price_cents = svcs.reduce((a, s) => a + s.price_cents, 0) * (b.quantity || 1);
         }
         return sendJson(res, 200, { ok: true, booking: b });
       }
@@ -445,9 +500,9 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { ok: true });
         }
         if (req.method === 'PUT' && action === 'profile') {
-          const { shop_name, barber_name, instagram } = body;
-          db.prepare('UPDATE barbers SET shop_name = ?, barber_name = ?, instagram = ? WHERE id = ?').run(
-            shop_name, barber_name, String(instagram || '').replace(/^@/, ''), barberId
+          const { shop_name, barber_name, instagram, pix_key } = body;
+          db.prepare('UPDATE barbers SET shop_name = ?, barber_name = ?, instagram = ?, pix_key = ? WHERE id = ?').run(
+            shop_name, barber_name, String(instagram || '').replace(/^@/, ''), pix_key ? String(pix_key).trim() : null, barberId
           );
           return sendJson(res, 200, { ok: true });
         }
@@ -491,6 +546,15 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST' && m) {
         if (!requireKey(req, m[1])) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
         db.prepare("UPDATE bookings SET status = 'cancelada' WHERE id = ? AND barber_id = ?").run(m[2], m[1]);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Confirmar pagamento Pix na mão: o barbeiro viu o dinheiro cair no banco
+      // e marca a reserva como paga na área do profissional.
+      m = p.match(/^\/api\/barbers\/(\d+)\/bookings\/(\d+)\/pay$/);
+      if (req.method === 'POST' && m) {
+        if (!requireKey(req, m[1])) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        db.prepare("UPDATE bookings SET payment_status = 'pago' WHERE id = ? AND barber_id = ? AND status = 'confirmada'").run(m[2], m[1]);
         return sendJson(res, 200, { ok: true });
       }
 
