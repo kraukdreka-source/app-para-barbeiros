@@ -79,6 +79,25 @@ try { db.exec('ALTER TABLE bookings ADD COLUMN quantity INTEGER NOT NULL DEFAULT
 // Migração Pix: chave Pix do barbeiro e status de pagamento da marcação.
 try { db.exec('ALTER TABLE barbers ADD COLUMN pix_key TEXT'); } catch { /* coluna já existe */ }
 try { db.exec("ALTER TABLE bookings ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'sem_pix'"); } catch { /* coluna já existe */ }
+// Migração Caixa: conta do patrão (dono da barbearia) e fechamentos de caixa.
+// O barbeiro ganha 50% e o patrão 50% de cada corte/serviço.
+try { db.exec('ALTER TABLE barbers ADD COLUMN owner_name TEXT'); } catch { /* coluna já existe */ }
+try { db.exec('ALTER TABLE barbers ADD COLUMN owner_pix_key TEXT'); } catch { /* coluna já existe */ }
+// Migração Caixa: forma de pagamento de cada marcação — pix, dinheiro, débito ou crédito.
+try { db.exec('ALTER TABLE bookings ADD COLUMN payment_method TEXT'); } catch { /* coluna já existe */ }
+db.exec(`
+CREATE TABLE IF NOT EXISTS cash_closings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  barber_id INTEGER NOT NULL REFERENCES barbers(id),
+  period_start TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  total_cents INTEGER NOT NULL,
+  barber_cents INTEGER NOT NULL,
+  owner_cents INTEGER NOT NULL,
+  bookings_count INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
 
 function hashKey(key) {
   return crypto.createHash('sha256').update(String(key)).digest('hex');
@@ -225,6 +244,44 @@ function bookingServiceNames(bookingId, fallbackName) {
   if (!svcs.length) return fallbackName || '';
   return svcs.map((s) => s.name).join(' + ');
 }
+function bookingPriceCents(b) {
+  const svcs = getBookingServices(b.id);
+  const unit = svcs.length ? svcs.reduce((a, s) => a + s.price_cents, 0) : (b.price_cents || 0);
+  return unit * (b.quantity || 1);
+}
+// Caixa: soma só marcações confirmadas (canceladas não entram) no período,
+// com o rateio 50% barbeiro / 50% patrão.
+function cashSummary(barberId, from, to) {
+  const rows = db
+    .prepare(
+      `SELECT bk.*, s.name AS service_name, s.price_cents FROM bookings bk
+       JOIN services s ON s.id = bk.service_id
+       WHERE bk.barber_id = ? AND bk.date >= ? AND bk.date <= ? AND bk.status = 'confirmada'
+       ORDER BY bk.date, bk.start_time`
+    )
+    .all(barberId, from, to);
+  let total = 0;
+  let received = 0;
+  const byService = {};
+  const byPayment = {};
+  const byMethod = { pix: 0, dinheiro: 0, debito: 0, credito: 0 };
+  const bookings = rows.map((b) => {
+    const price = bookingPriceCents(b);
+    total += price;
+    const paid = b.payment_status === 'pago';
+    if (paid) received += price;
+    const name = bookingServiceNames(b.id, b.service_name);
+    byService[name] = byService[name] || { count: 0, total_cents: 0 };
+    byService[name].count += b.quantity || 1;
+    byService[name].total_cents += price;
+    byPayment[b.payment_status || 'sem_pix'] = (byPayment[b.payment_status || 'sem_pix'] || 0) + price;
+    const method = b.payment_method || (b.payment_status === 'aguardando_pix' ? 'pix' : null);
+    if (method && byMethod[method] !== undefined) byMethod[method] += price;
+    return { id: b.id, client_name: b.client_name, date: b.date, start_time: b.start_time, end_time: b.end_time, code: b.code, quantity: b.quantity || 1, payment_status: b.payment_status || 'sem_pix', payment_method: method, service_name: name, price_cents: price };
+  });
+  const barberCents = Math.round(total / 2);
+  return { from, to, total_cents: total, received_cents: received, pending_cents: total - received, barber_cents: barberCents, owner_cents: total - barberCents, bookings_count: rows.length, cuts_count: bookings.reduce((a, b) => a + (b.quantity || 1), 0), by_service: byService, by_payment: byPayment, by_method: byMethod, bookings };
+}
 function freeSlots(barberId, service, dateStr) {
   // Feriado tem prioridade sobre o horário da semana: 10:00–14:00 por padrão
   const hol = getHoliday(barberId, dateStr);
@@ -334,8 +391,8 @@ const server = http.createServer(async (req, res) => {
         if (!requireKey(req, m[1]) && !(body.access_key && hashKey(body.access_key) === (db.prepare('SELECT access_key_hash FROM barbers WHERE id = ?').get(m[1]) || {}).access_key_hash)) {
           return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
         }
-        const row = db.prepare('SELECT id, shop_name, barber_name, instagram, pix_key FROM barbers WHERE id = ?').get(m[1]);
-        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), pix_key: row.pix_key || '', services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
+        const row = db.prepare('SELECT id, shop_name, barber_name, instagram, pix_key, owner_name, owner_pix_key FROM barbers WHERE id = ?').get(m[1]);
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), pix_key: row.pix_key || '', owner_name: row.owner_name || '', owner_pix_key: row.owner_pix_key || '', services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
       }
 
       // Horários livres de um serviço num dia — aceita 1 ou vários serviços
@@ -448,6 +505,34 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      // ----- Caixa (precisa da chave no header X-Access-Key) -----
+      // Uma caixinha por profissional: soma todos os cortes/serviços do período,
+      // por forma de pagamento (Pix, dinheiro, débito, crédito), com o rateio
+      // 50% barbeiro / 50% patrão. Canceladas não entram.
+      m = p.match(/^\/api\/barbers\/(\d+)\/cash(\/closings|\/close)?$/);
+      if (m) {
+        const barberId = Number(m[1]);
+        if (!requireKey(req, barberId)) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        if (req.method === 'GET' && !m[2]) {
+          const from = url.searchParams.get('from') || todayStr(-7);
+          const to = url.searchParams.get('to') || todayStr(0);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return sendJson(res, 400, { ok: false, error: 'Datas inválidas. Use AAAA-MM-DD.' });
+          return sendJson(res, 200, { ok: true, cash: cashSummary(barberId, from, to) });
+        }
+        if (req.method === 'GET' && m[2] === '/closings') {
+          const rows = db.prepare('SELECT * FROM cash_closings WHERE barber_id = ? ORDER BY created_at DESC LIMIT 20').all(barberId);
+          return sendJson(res, 200, { ok: true, closings: rows });
+        }
+        if (req.method === 'POST' && m[2] === '/close') {
+          const { period_start, period_end } = body;
+          if (!period_start || !period_end) return sendJson(res, 400, { ok: false, error: 'Informe o período do fechamento.' });
+          const s = cashSummary(barberId, period_start, period_end);
+          const r = db.prepare('INSERT INTO cash_closings (barber_id, period_start, period_end, total_cents, barber_cents, owner_cents, bookings_count) VALUES (?, ?, ?, ?, ?, ?, ?)').run(barberId, period_start, period_end, s.total_cents, s.barber_cents, s.owner_cents, s.bookings_count);
+          return sendJson(res, 201, { ok: true, closing: { id: Number(r.lastInsertRowid), barber_id: barberId, period_start, period_end, total_cents: s.total_cents, barber_cents: s.barber_cents, owner_cents: s.owner_cents, bookings_count: s.bookings_count, by_method: s.by_method, received_cents: s.received_cents, pending_cents: s.pending_cents } });
+        }
+        return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+      }
+
       // ----- Área do profissional (precisa da chave no header X-Access-Key) -----
       const proMatch = p.match(/^\/api\/barbers\/(\d+)\/(agenda|services|schedule|profile|change-key|holidays)$/);
       if (proMatch) {
@@ -500,9 +585,10 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { ok: true });
         }
         if (req.method === 'PUT' && action === 'profile') {
-          const { shop_name, barber_name, instagram, pix_key } = body;
-          db.prepare('UPDATE barbers SET shop_name = ?, barber_name = ?, instagram = ?, pix_key = ? WHERE id = ?').run(
-            shop_name, barber_name, String(instagram || '').replace(/^@/, ''), pix_key ? String(pix_key).trim() : null, barberId
+          const { shop_name, barber_name, instagram, pix_key, owner_name, owner_pix_key } = body;
+          db.prepare('UPDATE barbers SET shop_name = ?, barber_name = ?, instagram = ?, pix_key = ?, owner_name = ?, owner_pix_key = ? WHERE id = ?').run(
+            shop_name, barber_name, String(instagram || '').replace(/^@/, ''), pix_key ? String(pix_key).trim() : null,
+            owner_name ? String(owner_name).trim() : null, owner_pix_key ? String(owner_pix_key).trim() : null, barberId
           );
           return sendJson(res, 200, { ok: true });
         }
@@ -554,7 +640,19 @@ const server = http.createServer(async (req, res) => {
       m = p.match(/^\/api\/barbers\/(\d+)\/bookings\/(\d+)\/pay$/);
       if (req.method === 'POST' && m) {
         if (!requireKey(req, m[1])) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
-        db.prepare("UPDATE bookings SET payment_status = 'pago' WHERE id = ? AND barber_id = ? AND status = 'confirmada'").run(m[2], m[1]);
+        const method = ['pix', 'dinheiro', 'debito', 'credito'].includes(body.payment_method) ? body.payment_method : null;
+        if (method) db.prepare("UPDATE bookings SET payment_status = 'pago', payment_method = ? WHERE id = ? AND barber_id = ? AND status = 'confirmada'").run(method, m[2], m[1]);
+        else db.prepare("UPDATE bookings SET payment_status = 'pago' WHERE id = ? AND barber_id = ? AND status = 'confirmada'").run(m[2], m[1]);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Registrar a forma de pagamento sem dar baixa: o cliente pagou em dinheiro,
+      // débito ou crédito na hora, ou vai pagar no Pix.
+      m = p.match(/^\/api\/barbers\/(\d+)\/bookings\/(\d+)\/payment-method$/);
+      if (req.method === 'POST' && m) {
+        if (!requireKey(req, m[1])) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        if (!['pix', 'dinheiro', 'debito', 'credito'].includes(body.payment_method)) return sendJson(res, 400, { ok: false, error: 'Forma de pagamento inválida.' });
+        db.prepare("UPDATE bookings SET payment_method = ? WHERE id = ? AND barber_id = ? AND status = 'confirmada'").run(body.payment_method, m[2], m[1]);
         return sendJson(res, 200, { ok: true });
       }
 
