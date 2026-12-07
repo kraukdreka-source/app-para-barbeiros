@@ -76,7 +76,7 @@ async function loadHome() {
 }
 
 // ---------- Agendamento ----------
-let booking = null; // { barber, serviceId, date, slot }
+let booking = null; // { barber, serviceIds: [], date, slot }
 function nextOpenDay(barber) {
   for (let i = 0; i < 30; i++) {
     const iso = dateISO(i);
@@ -87,7 +87,7 @@ function nextOpenDay(barber) {
 }
 async function openBooking(barberId) {
   const data = await api(`/api/barbers/${barberId}`);
-  booking = { barber: data.barber, serviceId: null, date: nextOpenDay(data.barber), slot: null };
+  booking = { barber: data.barber, serviceIds: [], date: nextOpenDay(data.barber), slot: null };
   $('#book-shop').textContent = data.barber.shop_name;
   $('#book-barber').textContent = `${data.barber.barber_name} · @${data.barber.instagram}`;
   $('#book-error').textContent = '';
@@ -97,13 +97,28 @@ async function openBooking(barberId) {
   renderSlots();
   show('#view-book');
 }
+function selectedServices() {
+  return booking.serviceIds.map((id) => booking.barber.services.find((s) => s.id === id)).filter(Boolean);
+}
 function renderServices() {
   const el = $('#book-services');
-  el.innerHTML = booking.barber.services.map((s) =>
-    `<span class="chip ${booking.serviceId === s.id ? 'selected' : ''}" data-svc="${s.id}">${esc(s.name)} · ${s.duration_min} min · ${fmtBRL(s.price_cents)}</span>`
-  ).join('') || '<p class="muted">Essa barbearia ainda não cadastrou serviços.</p>';
+  const sel = selectedServices();
+  const totalMin = sel.reduce((a, s) => a + s.duration_min, 0);
+  const totalPrice = sel.reduce((a, s) => a + s.price_cents, 0);
+  el.innerHTML = (booking.barber.services.map((s) =>
+    `<span class="chip ${booking.serviceIds.includes(s.id) ? 'selected' : ''}" data-svc="${s.id}">${esc(s.name)} · ${s.duration_min} min · ${fmtBRL(s.price_cents)}</span>`
+  ).join('') || '<p class="muted">Essa barbearia ainda não cadastrou serviços.</p>')
+  + (sel.length ? `<p class="muted" style="margin-top:8px">Selecionado: ${sel.map((s) => esc(s.name)).join(' + ')} — total ${totalMin} min · ${fmtBRL(totalPrice)}</p>` : '<p class="muted" style="margin-top:8px">Toque para escolher um ou mais serviços — ex.: cabelo + barba + sobrancelha.</p>');
   el.querySelectorAll('[data-svc]').forEach((c) =>
-    c.addEventListener('click', () => { booking.serviceId = Number(c.dataset.svc); booking.slot = null; renderServices(); renderSlots(); })
+    c.addEventListener('click', () => {
+      const id = Number(c.dataset.svc);
+      booking.serviceIds = booking.serviceIds.includes(id)
+        ? booking.serviceIds.filter((x) => x !== id)
+        : [...booking.serviceIds, id];
+      booking.slot = null;
+      renderServices();
+      renderSlots();
+    })
   );
 }
 function renderDays() {
@@ -133,10 +148,10 @@ function renderDays() {
 }
 async function renderSlots() {
   const el = $('#book-slots');
-  if (!booking.serviceId) { el.innerHTML = '<p class="muted">Escolha um serviço primeiro.</p>'; return; }
+  if (!booking.serviceIds.length) { el.innerHTML = '<p class="muted">Escolha um serviço primeiro.</p>'; return; }
   el.innerHTML = '<p class="muted">Carregando horários…</p>';
   try {
-    const data = await api(`/api/barbers/${booking.barber.id}/availability?service_id=${booking.serviceId}&date=${booking.date}`);
+    const data = await api(`/api/barbers/${booking.barber.id}/availability?service_ids=${booking.serviceIds.join(',')}&date=${booking.date}`);
     if (!data.slots.length) { el.innerHTML = '<p class="muted">Nenhum horário livre nesse dia. Tente outro dia.</p>'; return; }
     el.innerHTML = data.slots.map((s) =>
       `<div class="slot ${booking.slot === s ? 'selected' : ''}" data-slot="${s}">${s}</div>`
@@ -152,20 +167,21 @@ $('#btn-confirm').addEventListener('click', async () => {
   const err = $('#book-error');
   err.textContent = '';
   const name = $('#client-name').value.trim();
-  if (!booking.serviceId) return (err.textContent = 'Escolha um serviço.');
+  if (!booking.serviceIds.length) return (err.textContent = 'Escolha um serviço.');
   if (!booking.slot) return (err.textContent = 'Escolha um horário.');
   if (!name) return (err.textContent = 'Informe seu nome.');
   try {
     const data = await api('/api/bookings', {
       method: 'POST',
-      body: JSON.stringify({ barber_id: booking.barber.id, service_id: booking.serviceId, date: booking.date, start_time: booking.slot, client_name: name }),
+      body: JSON.stringify({ barber_id: booking.barber.id, service_ids: booking.serviceIds, date: booking.date, start_time: booking.slot, client_name: name }),
     });
     const b = data.booking;
-    const svc = booking.barber.services.find((s) => s.id === booking.serviceId);
+    const svcNames = b.service || selectedServices().map((s) => s.name).join(' + ');
+    const totalPrice = b.total_price_cents ?? selectedServices().reduce((a, s) => a + s.price_cents, 0);
     $('#confirm-code').textContent = b.code;
     $('#confirm-details').textContent =
-      `${b.client_name} · ${svc.name} · ${fmtDateBR(b.date)} às ${b.start_time} · ${booking.barber.shop_name}`;
-    const msg = `Oi! Marquei um horário na ${booking.barber.shop_name}: ${svc.name}, ${fmtDateBR(b.date)} às ${b.start_time}. Meu nome é ${b.client_name} e o código é ${b.code}.`;
+      `${b.client_name} · ${svcNames} · ${fmtDateBR(b.date)} às ${b.start_time}–${b.end_time} · ${fmtBRL(totalPrice)} · ${booking.barber.shop_name}`;
+    const msg = `Oi! Marquei um horário na ${booking.barber.shop_name}: ${svcNames}, ${fmtDateBR(b.date)} às ${b.start_time}. Meu nome é ${b.client_name} e o código é ${b.code}.`;
     $('#confirm-message').textContent = msg;
     $('#btn-direct').onclick = () => window.open(`https://ig.me/m/${data.barber.instagram}`, '_blank');
     $('#btn-copy').onclick = async () => {
@@ -330,7 +346,6 @@ function renderProServices() {
     await refreshPro();
   });
 }
-
 function renderProSchedule() {
   const el = $('#pro-schedule');
   const b = window._pro;

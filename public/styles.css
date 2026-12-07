@@ -2,12 +2,14 @@
   --bg: #0a0a0a;
   --surface: #161616;
   --surface2: #1f1f1f;
-  --red: #e50914;
-  --red-dark: #b00610;
+  /* Cor da logo Inspired Barber: verde-limão neon sobre preto */
+  --red: #c8ff00;
+  --red-dark: #a6d600;
   --text: #f5f5f5;
   --muted: #b3b3b3;
   --border: #2c2c2c;
   --green: #22c55e;
+  --on-accent: #0a0a0a;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -32,6 +34,7 @@ header {
 }
 header h1 { font-size: 20px; letter-spacing: .5px; }
 header h1 span { color: var(--red); }
+header .logo { height: 64px; width: auto; display: block; }
 header .tag { color: var(--muted); font-size: 13px; }
 main { max-width: 720px; margin: 0 auto; padding: 16px 14px 60px; }
 button, input, select {
@@ -40,6 +43,7 @@ button, input, select {
 }
 button {
   background: var(--red);
+  color: var(--on-accent);
   border: none;
   border-radius: 10px;
   padding: 12px 18px;
@@ -84,7 +88,7 @@ label { display: block; font-size: 14px; color: var(--muted); margin: 12px 0 6px
   cursor: pointer;
   font-size: 14px;
 }
-.chip.selected { background: var(--red); border-color: var(--red); color: #fff; font-weight: 700; }
+.chip.selected { background: var(--red); border-color: var(--red); color: var(--on-accent); font-weight: 700; }
 .chip.disabled { opacity: .35; cursor: not-allowed; text-decoration: line-through; }
 .daygrid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin: 10px 0; }
 .day {
@@ -97,8 +101,8 @@ label { display: block; font-size: 14px; color: var(--muted); margin: 12px 0 6px
   font-size: 13px;
 }
 .day small { display: block; color: var(--muted); font-size: 11px; }
-.day.selected { background: var(--red); border-color: var(--red); font-weight: 700; }
-.day.selected small { color: #fff; }
+.day.selected { background: var(--red); border-color: var(--red); color: var(--on-accent); font-weight: 700; }
+.day.selected small { color: var(--on-accent); }
 .day.closed { opacity: .35; cursor: not-allowed; }
 .slots { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
 .slot {
@@ -110,7 +114,7 @@ label { display: block; font-size: 14px; color: var(--muted); margin: 12px 0 6px
   cursor: pointer;
   font-size: 14px;
 }
-.slot.selected { background: var(--red); border-color: var(--red); font-weight: 700; }
+.slot.selected { background: var(--red); border-color: var(--red); color: var(--on-accent); font-weight: 700; }
 .tabs { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 12px; }
 .tab {
   background: var(--surface2);
@@ -122,7 +126,7 @@ label { display: block; font-size: 14px; color: var(--muted); margin: 12px 0 6px
   font-size: 14px;
   width: auto;
 }
-.tab.selected { background: var(--red); border-color: var(--red); }
+.tab.selected { background: var(--red); border-color: var(--red); color: var(--on-accent); }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 td, th { padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: left; }
 .cancelada td { text-decoration: line-through; opacity: .55; }
@@ -137,7 +141,7 @@ td, th { padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: l
 }
 .badge.cancelada { background: #666; color: #fff; }
 .notice {
-  background: #2a0d0d;
+  background: #1a2005;
   border: 1px solid var(--red);
   border-radius: 12px;
   padding: 14px;
