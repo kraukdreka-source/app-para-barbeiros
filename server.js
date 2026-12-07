@@ -60,6 +60,14 @@ CREATE TABLE IF NOT EXISTS bookings (
   status TEXT NOT NULL DEFAULT 'confirmada', -- confirmada | cancelada
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS holidays (
+  barber_id INTEGER NOT NULL REFERENCES barbers(id),
+  date TEXT NOT NULL,        -- YYYY-MM-DD
+  open INTEGER NOT NULL DEFAULT 1,
+  start_time TEXT NOT NULL DEFAULT '10:00',
+  end_time TEXT NOT NULL DEFAULT '14:00',
+  PRIMARY KEY (barber_id, date)
+);
 `);
 
 function hashKey(key) {
@@ -110,7 +118,17 @@ if (db.prepare('SELECT COUNT(*) AS n FROM barbers').get().n === 0) {
     { name: 'Degradê', price_cents: 4500, duration_min: 40 },
     { name: 'Social', price_cents: 4500, duration_min: 20 },
     { name: 'Barba', price_cents: 4000, duration_min: 20 },
+    { name: 'Nevou', price_cents: 15000, duration_min: 100 },
+    { name: 'Platinado', price_cents: 15000, duration_min: 100 },
+    { name: 'Sobrancelha', price_cents: 1500, duration_min: 10 },
+    { name: 'Pigmentação', price_cents: 4000, duration_min: 30 },
+    { name: 'Limpeza de pele', price_cents: 2000, duration_min: 15 },
   ]);
+  // Feriados com horário especial 10:00–14:00 (regra do Carlos, 07/12/2026)
+  // Exceção: Natal 25/12/2026 o Carlos não abre — fechado
+  const hol = db.prepare('INSERT OR REPLACE INTO holidays (barber_id, date, open, start_time, end_time) VALUES (?, ?, ?, ?, ?)');
+  hol.run(id, '2026-12-25', 0, '00:00', '00:00'); // Natal — fechado
+  hol.run(id, '2027-01-01', 1, '10:00', '14:00'); // Ano Novo — feriado 10:00–14:00
   console.log(`[seed] Carlin Barbearia criada (id=${id}).`);
   console.log('[seed] Chave de acesso da Carlin (área do profissional): ' + seedKey);
   console.log('[seed] Para fixar a chave, defina a variável SEED_CARLIN_ACCESS_KEY antes do primeiro boot.');
@@ -146,11 +164,26 @@ function getServices(barberId) {
 function getSchedule(barberId) {
   return db.prepare('SELECT weekday, open, start_time, end_time FROM schedules WHERE barber_id = ? ORDER BY weekday').all(barberId);
 }
+function getHoliday(barberId, dateStr) {
+  return db.prepare('SELECT date, open, start_time, end_time FROM holidays WHERE barber_id = ? AND date = ?').get(barberId, dateStr) || null;
+}
+function getHolidays(barberId) {
+  return db.prepare('SELECT date, open, start_time, end_time FROM holidays WHERE barber_id = ? ORDER BY date').all(barberId);
+}
 function freeSlots(barberId, service, dateStr) {
-  const day = getSchedule(barberId).find((d) => d.weekday === weekdayOf(dateStr));
-  if (!day || !day.open) return [];
-  const open = toMin(day.start_time);
-  const close = toMin(day.end_time);
+  // Feriado tem prioridade sobre o horário da semana: 10:00–14:00 por padrão
+  const hol = getHoliday(barberId, dateStr);
+  let open, close;
+  if (hol) {
+    if (!hol.open) return [];
+    open = toMin(hol.start_time);
+    close = toMin(hol.end_time);
+  } else {
+    const day = getSchedule(barberId).find((d) => d.weekday === weekdayOf(dateStr));
+    if (!day || !day.open) return [];
+    open = toMin(day.start_time);
+    close = toMin(day.end_time);
+  }
   const dur = service.duration_min;
   const taken = db
     .prepare("SELECT start_time, end_time FROM bookings WHERE barber_id = ? AND date = ? AND status = 'confirmada'")
@@ -226,7 +259,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET' && m) {
         const row = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers WHERE id = ?').get(m[1]);
         if (!row) return sendJson(res, 404, { ok: false, error: 'Barbearia não encontrada.' });
-        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id) } });
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
       }
 
       // Cadastrar barbearia
@@ -247,7 +280,7 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
         }
         const row = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers WHERE id = ?').get(m[1]);
-        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id) } });
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
       }
 
       // Horários livres de um serviço num dia
@@ -315,11 +348,30 @@ const server = http.createServer(async (req, res) => {
       }
 
       // ----- Área do profissional (precisa da chave no header X-Access-Key) -----
-      const proMatch = p.match(/^\/api\/barbers\/(\d+)\/(agenda|services|schedule|profile|change-key)$/);
+      const proMatch = p.match(/^\/api\/barbers\/(\d+)\/(agenda|services|schedule|profile|change-key|holidays)$/);
       if (proMatch) {
         const barberId = Number(proMatch[1]);
         const action = proMatch[2];
         if (!requireKey(req, barberId)) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+
+        if (req.method === 'GET' && action === 'holidays') {
+          return sendJson(res, 200, { ok: true, holidays: getHolidays(barberId) });
+        }
+        if (req.method === 'POST' && action === 'holidays') {
+          const { date, start_time, end_time, open } = body;
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return sendJson(res, 400, { ok: false, error: 'Data inválida. Use AAAA-MM-DD.' });
+          // Padrão do Carlos para feriado: abre 10:00, fecha 14:00
+          const st = start_time || '10:00';
+          const et = end_time || '14:00';
+          db.prepare('INSERT OR REPLACE INTO holidays (barber_id, date, open, start_time, end_time) VALUES (?, ?, ?, ?, ?)').run(barberId, date, open === 0 ? 0 : 1, st, et);
+          return sendJson(res, 201, { ok: true, holiday: { date, open: open === 0 ? 0 : 1, start_time: st, end_time: et } });
+        }
+        if (req.method === 'DELETE' && action === 'holidays') {
+          const { date } = body;
+          if (!date) return sendJson(res, 400, { ok: false, error: 'Informe a data.' });
+          db.prepare('DELETE FROM holidays WHERE barber_id = ? AND date = ?').run(barberId, date);
+          return sendJson(res, 200, { ok: true });
+        }
 
         if (req.method === 'GET' && action === 'agenda') {
           const from = url.searchParams.get('from') || todayStr(0);
@@ -361,6 +413,15 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
       }
 
+      // Excluir um feriado pela data: DELETE /api/barbers/:id/holidays/:date
+      m = p.match(/^\/api\/barbers\/(\d+)\/holidays\/(\d{4}-\d{2}-\d{2})$/);
+      if (req.method === 'DELETE' && m) {
+        if (!requireKey(req, m[1])) return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        db.prepare('DELETE FROM holidays WHERE barber_id = ? AND date = ?').run(m[1], m[2]);
+        // Também limpa da tabela se a barbearia for excluída futuramente — mantido simples aqui
+        return sendJson(res, 200, { ok: true });
+      }
+
       // Serviços: editar / excluir (área do profissional)
       m = p.match(/^\/api\/services\/(\d+)$/);
       if (m) {
@@ -400,6 +461,7 @@ const server = http.createServer(async (req, res) => {
         db.prepare('DELETE FROM bookings WHERE barber_id = ?').run(targetId);
         db.prepare('DELETE FROM services WHERE barber_id = ?').run(targetId);
         db.prepare('DELETE FROM schedules WHERE barber_id = ?').run(targetId);
+        db.prepare('DELETE FROM holidays WHERE barber_id = ?').run(targetId);
         db.prepare('DELETE FROM barbers WHERE id = ?').run(targetId);
         return sendJson(res, 200, { ok: true });
       }
