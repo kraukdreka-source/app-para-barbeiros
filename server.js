@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS holidays (
   end_time TEXT NOT NULL DEFAULT '14:00',
   PRIMARY KEY (barber_id, date)
 );
+CREATE TABLE IF NOT EXISTS booking_services (
+  booking_id INTEGER NOT NULL REFERENCES bookings(id),
+  service_id INTEGER NOT NULL REFERENCES services(id),
+  PRIMARY KEY (booking_id, service_id)
+);
 `);
 
 function hashKey(key) {
@@ -111,10 +116,10 @@ function seedBarber(shop, barber, instagram, accessKey, services) {
   return barberId;
 }
 
-// Semente: Carlin Barbearia é a primeira barbearia do app.
+// Semente: Inspired Barber é a primeira barbearia do app (Carlos, @carlosh_s.g).
 if (db.prepare('SELECT COUNT(*) AS n FROM barbers').get().n === 0) {
   const seedKey = process.env.SEED_CARLIN_ACCESS_KEY || randomKey();
-  const id = seedBarber('Carlin Barbearia', 'Carlos', 'carlosh_s.g', seedKey, [
+  const id = seedBarber('Inspired Barber', 'Carlos', 'carlosh_s.g', seedKey, [
     { name: 'Degradê', price_cents: 4500, duration_min: 40 },
     { name: 'Social', price_cents: 4500, duration_min: 20 },
     { name: 'Barba', price_cents: 4000, duration_min: 20 },
@@ -129,7 +134,7 @@ if (db.prepare('SELECT COUNT(*) AS n FROM barbers').get().n === 0) {
   const hol = db.prepare('INSERT OR REPLACE INTO holidays (barber_id, date, open, start_time, end_time) VALUES (?, ?, ?, ?, ?)');
   hol.run(id, '2026-12-25', 0, '00:00', '00:00'); // Natal — fechado
   hol.run(id, '2027-01-01', 1, '10:00', '14:00'); // Ano Novo — feriado 10:00–14:00
-  console.log(`[seed] Carlin Barbearia criada (id=${id}).`);
+  console.log(`[seed] Inspired Barber criada (id=${id}).`);
   console.log('[seed] Chave de acesso da Carlin (área do profissional): ' + seedKey);
   console.log('[seed] Para fixar a chave, defina a variável SEED_CARLIN_ACCESS_KEY antes do primeiro boot.');
 }
@@ -169,6 +174,18 @@ function getHoliday(barberId, dateStr) {
 }
 function getHolidays(barberId) {
   return db.prepare('SELECT date, open, start_time, end_time FROM holidays WHERE barber_id = ? ORDER BY date').all(barberId);
+}
+function getBookingServices(bookingId) {
+  const rows = db.prepare(
+    `SELECT s.id, s.name, s.price_cents, s.duration_min FROM booking_services bs
+     JOIN services s ON s.id = bs.service_id WHERE bs.booking_id = ? ORDER BY s.id`
+  ).all(bookingId);
+  return rows;
+}
+function bookingServiceNames(bookingId, fallbackName) {
+  const svcs = getBookingServices(bookingId);
+  if (!svcs.length) return fallbackName || '';
+  return svcs.map((s) => s.name).join(' + ');
 }
 function freeSlots(barberId, service, dateStr) {
   // Feriado tem prioridade sobre o horário da semana: 10:00–14:00 por padrão
@@ -283,45 +300,68 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
       }
 
-      // Horários livres de um serviço num dia
+      // Horários livres de um serviço num dia — aceita 1 ou vários serviços
+      // (service_id=1 ou service_ids=1,3,6). A duração total é a soma dos serviços.
       m = p.match(/^\/api\/barbers\/(\d+)\/availability$/);
       if (req.method === 'GET' && m) {
-        const serviceId = Number(url.searchParams.get('service_id'));
         const dateStr = url.searchParams.get('date');
-        const service = db.prepare('SELECT * FROM services WHERE id = ? AND barber_id = ?').get(serviceId, m[1]);
-        if (!service) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        const idsParam = url.searchParams.get('service_ids');
+        const ids = idsParam
+          ? idsParam.split(',').map((x) => Number(x)).filter((n) => Number.isFinite(n))
+          : [Number(url.searchParams.get('service_id'))];
+        if (!ids.length) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        const placeholders = ids.map(() => '?').join(',');
+        const services = db.prepare(`SELECT * FROM services WHERE id IN (${placeholders}) AND barber_id = ?`).all(...ids, m[1]);
+        if (!services.length || services.length !== ids.length) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        const totalDuration = services.reduce((a, s) => a + s.duration_min, 0);
+        const totalPrice = services.reduce((a, s) => a + s.price_cents, 0);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || '')) return sendJson(res, 400, { ok: false, error: 'Data inválida.' });
         if (dateStr < todayStr(0) || dateStr > todayStr(30)) return sendJson(res, 400, { ok: false, error: 'Escolha um dia entre hoje e 30 dias à frente.' });
-        return sendJson(res, 200, { ok: true, slots: freeSlots(Number(m[1]), service, dateStr) });
+        return sendJson(res, 200, { ok: true, slots: freeSlots(Number(m[1]), { duration_min: totalDuration }, dateStr), total_duration_min: totalDuration, total_price_cents: totalPrice, services });
       }
 
-      // Criar marcação
+      // Criar marcação — aceita 1 serviço (service_id) ou vários (service_ids: [1,3,6])
       if (req.method === 'POST' && p === '/api/bookings') {
-        const { barber_id, service_id, date, start_time, client_name } = body;
-        const service = db.prepare('SELECT * FROM services WHERE id = ? AND barber_id = ?').get(service_id, barber_id);
-        if (!service) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        const { barber_id, service_id, service_ids, date, start_time, client_name } = body;
+        const ids = Array.isArray(service_ids) && service_ids.length
+          ? service_ids.map((x) => Number(x)).filter((n) => Number.isFinite(n))
+          : [Number(service_id)];
+        if (!ids.length) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        const placeholders = ids.map(() => '?').join(',');
+        const services = db.prepare(`SELECT * FROM services WHERE id IN (${placeholders}) AND barber_id = ?`).all(...ids, barber_id);
+        if (!services.length || services.length !== ids.length) return sendJson(res, 404, { ok: false, error: 'Serviço não encontrado.' });
+        // Mantém a ordem escolhida pelo cliente
+        const ordered = ids.map((id) => services.find((s) => s.id === id));
+        const totalDuration = ordered.reduce((a, s) => a + s.duration_min, 0);
+        const totalPrice = ordered.reduce((a, s) => a + s.price_cents, 0);
+        const serviceNames = ordered.map((s) => s.name).join(' + ');
         if (!client_name || !String(client_name).trim()) return sendJson(res, 400, { ok: false, error: 'Informe o nome do cliente.' });
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '') || date < todayStr(0) || date > todayStr(30)) {
           return sendJson(res, 400, { ok: false, error: 'Escolha um dia entre hoje e 30 dias à frente.' });
         }
-        const slots = freeSlots(Number(barber_id), service, date);
+        const slots = freeSlots(Number(barber_id), { duration_min: totalDuration }, date);
         if (!slots.includes(start_time)) return sendJson(res, 409, { ok: false, error: 'Esse horário não está mais livre. Escolha outro.' });
-        const endTime = toTime(toMin(start_time) + service.duration_min);
+        const endTime = toTime(toMin(start_time) + totalDuration);
         let code = genCode();
+        let bookingId = null;
         for (let i = 0; i < 5; i++) {
           try {
-            db.prepare(
+            const r = db.prepare(
               'INSERT INTO bookings (barber_id, service_id, client_name, date, start_time, end_time, code) VALUES (?, ?, ?, ?, ?, ?, ?)'
-            ).run(barber_id, service_id, String(client_name).trim(), date, start_time, endTime, code);
+            ).run(barber_id, ordered[0].id, String(client_name).trim(), date, start_time, endTime, code);
+            bookingId = Number(r.lastInsertRowid);
             break;
           } catch (e) {
             code = genCode();
           }
         }
+        if (!bookingId) return sendJson(res, 500, { ok: false, error: 'Não consegui criar a marcação. Tente de novo.' });
+        const linkStmt = db.prepare('INSERT INTO booking_services (booking_id, service_id) VALUES (?, ?)');
+        for (const s of ordered) linkStmt.run(bookingId, s.id);
         const barber = db.prepare('SELECT instagram, shop_name FROM barbers WHERE id = ?').get(barber_id);
         return sendJson(res, 201, {
           ok: true,
-          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: service.name },
+          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: serviceNames, services: ordered, total_duration_min: totalDuration, total_price_cents: totalPrice },
           barber: { instagram: barber.instagram, shop_name: barber.shop_name },
         });
       }
@@ -337,6 +377,12 @@ const server = http.createServer(async (req, res) => {
           )
           .get(m[1].toUpperCase());
         if (!b) return sendJson(res, 404, { ok: false, error: 'Nenhuma marcação encontrada com esse código.' });
+        const svcs = getBookingServices(b.id);
+        if (svcs.length) {
+          b.services = svcs;
+          b.service_name = svcs.map((s) => s.name).join(' + ');
+          b.price_cents = svcs.reduce((a, s) => a + s.price_cents, 0);
+        }
         return sendJson(res, 200, { ok: true, booking: b });
       }
 
@@ -382,6 +428,7 @@ const server = http.createServer(async (req, res) => {
                WHERE bk.barber_id = ? AND bk.date >= ? ORDER BY bk.date, bk.start_time`
             )
             .all(barberId, from);
+          for (const r of rows) r.service_name = bookingServiceNames(r.id, r.service_name);
           return sendJson(res, 200, { ok: true, bookings: rows });
         }
         if (req.method === 'POST' && action === 'services') {
@@ -451,13 +498,14 @@ const server = http.createServer(async (req, res) => {
       m = p.match(/^\/api\/barbers\/(\d+)$/);
       if (req.method === 'DELETE' && m) {
         const targetId = Number(m[1]);
-        if (targetId === 1) return sendJson(res, 403, { ok: false, error: 'A Carlin Barbearia não pode ser excluída.' });
+        if (targetId === 1) return sendJson(res, 403, { ok: false, error: 'A Inspired Barber não pode ser excluída.' });
         const owner = db.prepare('SELECT access_key_hash FROM barbers WHERE id = 1').get();
         if (!owner || !req.headers['x-access-key'] || hashKey(req.headers['x-access-key']) !== owner.access_key_hash) {
           return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
         }
         const target = db.prepare('SELECT id FROM barbers WHERE id = ?').get(targetId);
         if (!target) return sendJson(res, 404, { ok: false, error: 'Barbearia não encontrada.' });
+        db.prepare('DELETE FROM booking_services WHERE booking_id IN (SELECT id FROM bookings WHERE barber_id = ?)').run(targetId);
         db.prepare('DELETE FROM bookings WHERE barber_id = ?').run(targetId);
         db.prepare('DELETE FROM services WHERE barber_id = ?').run(targetId);
         db.prepare('DELETE FROM schedules WHERE barber_id = ?').run(targetId);
