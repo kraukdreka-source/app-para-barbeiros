@@ -113,10 +113,11 @@ function renderDays() {
     const iso = dateISO(i);
     const wd = weekdayOf(iso);
     const day = booking.barber.schedule.find((d) => d.weekday === wd);
-    const closed = !day || !day.open;
+    const hol = (booking.barber.holidays || []).find((h) => h.date === iso);
+    const closed = hol ? !hol.open : (!day || !day.open);
     const [, m, d] = iso.split('-');
     html += `<div class="day ${closed ? 'closed' : ''} ${booking.date === iso ? 'selected' : ''}" data-day="${iso}">
-      <small>${WEEKDAYS[wd]}</small>${Number(d)}/${Number(m)}${closed ? '<small>fechado</small>' : ''}
+      <small>${WEEKDAYS[wd]}</small>${Number(d)}/${Number(m)}${closed ? '<small>fechado</small>' : hol ? '<small>feriado 10–14h</small>' : ''}
     </div>`;
   }
   el.innerHTML = html;
@@ -329,16 +330,23 @@ function renderProServices() {
     await refreshPro();
   });
 }
+
 function renderProSchedule() {
   const el = $('#pro-schedule');
   const b = window._pro;
+  const holidays = b.holidays || [];
   el.innerHTML = `<h3>Horários da semana</h3>` + b.schedule.map((d, i) => `
     <div class="row" style="margin:8px 0">
       <span style="flex:0 0 90px">${WEEKDAYS_FULL[d.weekday]}</span>
       <select data-sch-open="${i}"><option value="1" ${d.open ? 'selected' : ''}>Aberto</option><option value="0" ${!d.open ? 'selected' : ''}>Fechado</option></select>
       <input type="time" data-sch-start="${i}" value="${d.start_time}">
       <input type="time" data-sch-end="${i}" value="${d.end_time}">
-    </div>`).join('') + `<div style="height:10px"></div><button id="btn-save-sch">Salvar horários</button>`;
+    </div>`).join('') + `<div style="height:10px"></div><button id="btn-save-sch">Salvar horários</button>
+    <h3 style="margin-top:22px">Feriados — abre 10:00, fecha 14:00</h3>
+    <p class="muted">Nesses dias o app só libera horários das 10:00 às 14:00, mesmo que o dia da semana tenha outro horário.</p>
+    ${holidays.length ? holidays.map((h) => `<div class="row" style="margin:6px 0"><span>${fmtDateBR(h.date)} · ${h.open ? h.start_time + '–' + h.end_time : 'Fechado'}</span><button class="ghost small" data-del-hol="${h.date}">Remover</button></div>`).join('') : '<p class="muted">Nenhum feriado cadastrado.</p>'}
+    <label>Adicionar feriado</label><input id="new-hol-date" type="date">
+    <div style="height:10px"></div><button id="btn-add-hol">Adicionar feriado (10:00–14:00)</button>`;
   $('#btn-save-sch').addEventListener('click', async () => {
     const s = session.get();
     const days = b.schedule.map((d, i) => ({
@@ -350,6 +358,24 @@ function renderProSchedule() {
     await api(`/api/barbers/${s.barber_id}/schedule`, { method: 'PUT', headers: proHeaders(), body: JSON.stringify({ days }) });
     await refreshPro();
     alert('Horários salvos.');
+  });
+  el.querySelectorAll('[data-del-hol]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const s = session.get();
+      await api(`/api/barbers/${s.barber_id}/holidays/${btn.dataset.delHol}`, { method: 'DELETE', headers: proHeaders() });
+      await refreshPro();
+    })
+  );
+  $('#btn-add-hol').addEventListener('click', async () => {
+    const s = session.get();
+    const date = $('#new-hol-date').value;
+    if (!date) return alert('Escolha a data do feriado.');
+    await api(`/api/barbers/${s.barber_id}/holidays`, {
+      method: 'POST', headers: proHeaders(),
+      body: JSON.stringify({ date, start_time: '10:00', end_time: '14:00', open: 1 }),
+    });
+    await refreshPro();
+    alert('Feriado adicionado: 10:00–14:00.');
   });
 }
 function renderProProfile() {
