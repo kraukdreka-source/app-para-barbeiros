@@ -77,7 +77,7 @@ async function loadHome() {
 }
 
 // ---------- Agendamento ----------
-let booking = null; // { barber, serviceIds: [], quantity, date, slot }
+let booking = null; // { barber, serviceIds: [], quantity, date, slot, paymentMethod }
 // quantity = quantos clientes na mesma marcação (ex.: casal, 2 cortes). Máx. 4.
 function nextOpenDay(barber) {
   for (let i = 0; i < 30; i++) {
@@ -89,7 +89,7 @@ function nextOpenDay(barber) {
 }
 async function openBooking(barberId) {
   const data = await api(`/api/barbers/${barberId}`);
-  booking = { barber: data.barber, serviceIds: [], quantity: 1, date: nextOpenDay(data.barber), slot: null };
+  booking = { barber: data.barber, serviceIds: [], quantity: 1, date: nextOpenDay(data.barber), slot: null, paymentMethod: data.barber.has_pix ? 'pix' : 'dinheiro' };
   $('#book-shop').textContent = data.barber.shop_name;
   $('#book-barber').textContent = `${data.barber.barber_name} · @${data.barber.instagram}`;
   $('#book-error').textContent = '';
@@ -97,7 +97,20 @@ async function openBooking(barberId) {
   renderServices();
   renderDays();
   renderSlots();
+  renderPayment();
   show('#view-book');
+}
+// Forma de pagamento escolhida pelo cliente na hora de marcar — já entra
+// certa no caixa do barbeiro. Pix só aparece se o barbeiro cadastrou chave.
+function renderPayment() {
+  const el = $('#book-payment');
+  const methods = booking.barber.has_pix ? ['pix', 'dinheiro', 'debito', 'credito'] : ['dinheiro', 'debito', 'credito'];
+  el.innerHTML = methods.map((m) =>
+    `<span class="chip ${booking.paymentMethod === m ? 'selected' : ''}" data-pay-method="${m}">${PAY_METHODS[m]}</span>`
+  ).join('');
+  el.querySelectorAll('[data-pay-method]').forEach((c) =>
+    c.addEventListener('click', () => { booking.paymentMethod = c.dataset.payMethod; renderPayment(); })
+  );
 }
 function selectedServices() {
   return booking.serviceIds.map((id) => booking.barber.services.find((s) => s.id === id)).filter(Boolean);
@@ -191,16 +204,17 @@ $('#btn-confirm').addEventListener('click', async () => {
   try {
     const data = await api('/api/bookings', {
       method: 'POST',
-      body: JSON.stringify({ barber_id: booking.barber.id, service_ids: booking.serviceIds, quantity: booking.quantity || 1, date: booking.date, start_time: booking.slot, client_name: name }),
+      body: JSON.stringify({ barber_id: booking.barber.id, service_ids: booking.serviceIds, quantity: booking.quantity || 1, date: booking.date, start_time: booking.slot, client_name: name, payment_method: booking.paymentMethod }),
     });
     const b = data.booking;
     const qty = b.quantity || 1;
     const qtyText = qty === 1 ? '1 cliente' : `${qty} clientes`;
     const svcNames = b.service || selectedServices().map((s) => s.name).join(' + ');
     const totalPrice = b.total_price_cents ?? selectedServices().reduce((a, s) => a + s.price_cents, 0) * qty;
+    const payLabel = PAY_METHODS[b.payment_method || booking.paymentMethod] || '';
     $('#confirm-code').textContent = b.code;
     $('#confirm-details').textContent =
-      `${b.client_name} · ${svcNames} × ${qty} (${qtyText}) · ${fmtDateBR(b.date)} às ${b.start_time}–${b.end_time} · ${fmtBRL(totalPrice)} · ${booking.barber.shop_name}`;
+      `${b.client_name} · ${svcNames} × ${qty} (${qtyText}) · ${fmtDateBR(b.date)} às ${b.start_time}–${b.end_time} · ${fmtBRL(totalPrice)} · Pagamento: ${payLabel}${b.payment_method === 'dinheiro' || b.payment_method === 'debito' || b.payment_method === 'credito' ? ' (pagar na barbearia)' : ''} · ${booking.barber.shop_name}`;
     // Pix simples: mostra chave + código copia e cola, se o barbeiro cadastrou chave.
     const pixBox = $('#confirm-pix');
     if (data.pix) {
@@ -228,7 +242,7 @@ $('#btn-confirm').addEventListener('click', async () => {
     } else {
       pixBox.classList.add('hidden');
     }
-    const msg = `Oi! Marquei um horário na ${booking.barber.shop_name}: ${svcNames} para ${qtyText}, ${fmtDateBR(b.date)} às ${b.start_time}. Meu nome é ${b.client_name} e o código é ${b.code}.${data.pix ? ` Vou pagar ${fmtBRL(data.pix.amount_cents)} no Pix.` : ''}`;
+    const msg = `Oi! Marquei um horário na ${booking.barber.shop_name}: ${svcNames} para ${qtyText}, ${fmtDateBR(b.date)} às ${b.start_time}. Meu nome é ${b.client_name} e o código é ${b.code}.${data.pix ? ` Vou pagar ${fmtBRL(data.pix.amount_cents)} no Pix.` : payLabel ? ` Vou pagar ${fmtBRL(totalPrice)} em ${payLabel.toLowerCase()} na barbearia.` : ''}`;
     $('#confirm-message').textContent = msg;
     $('#btn-direct').onclick = () => window.open(`https://ig.me/m/${data.barber.instagram}`, '_blank');
     $('#btn-copy').onclick = async () => {
@@ -252,7 +266,8 @@ $('#btn-lookup').addEventListener('click', async () => {
       ? '<span class="badge">Confirmada</span>'
       : '<span class="badge cancelada">Cancelada</span>';
     const bQty = b.quantity || 1;
-    const payText = b.payment_status === 'pago' ? ' · Pix pago' : b.payment_status === 'aguardando_pix' ? ' · Pix aguardando pagamento' : '';
+    const payMethodLabel = b.payment_method ? PAY_METHODS[b.payment_method] : (b.payment_status === 'aguardando_pix' ? 'Pix' : '');
+    const payText = b.payment_status === 'pago' ? ` · ${payMethodLabel} pago` : b.payment_status === 'aguardando_pix' ? ' · Pix aguardando pagamento' : payMethodLabel ? ` · ${payMethodLabel}` : '';
     out.innerHTML = `<div class="card" style="margin-top:10px">
       <p><strong>${esc(b.client_name)}</strong> · ${esc(b.service_name)}${bQty > 1 ? ` × ${bQty} (${bQty} clientes)` : ''} · ${fmtBRL(b.price_cents)}${payText}</p>
       <p class="muted">${fmtDateBR(b.date)} às ${b.start_time} · ${esc(b.shop_name)} — ${esc(b.barber_name)} (@${esc(b.instagram)})</p>
