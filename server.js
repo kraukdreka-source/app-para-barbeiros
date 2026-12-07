@@ -386,6 +386,24 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      // Excluir uma barbearia (só o dono da Carlin, barbeiro id 1, pode excluir outras)
+      m = p.match(/^\/api\/barbers\/(\d+)$/);
+      if (req.method === 'DELETE' && m) {
+        const targetId = Number(m[1]);
+        if (targetId === 1) return sendJson(res, 403, { ok: false, error: 'A Carlin Barbearia não pode ser excluída.' });
+        const owner = db.prepare('SELECT access_key_hash FROM barbers WHERE id = 1').get();
+        if (!owner || !req.headers['x-access-key'] || hashKey(req.headers['x-access-key']) !== owner.access_key_hash) {
+          return sendJson(res, 401, { ok: false, error: 'Chave de acesso incorreta.' });
+        }
+        const target = db.prepare('SELECT id FROM barbers WHERE id = ?').get(targetId);
+        if (!target) return sendJson(res, 404, { ok: false, error: 'Barbearia não encontrada.' });
+        db.prepare('DELETE FROM bookings WHERE barber_id = ?').run(targetId);
+        db.prepare('DELETE FROM services WHERE barber_id = ?').run(targetId);
+        db.prepare('DELETE FROM schedules WHERE barber_id = ?').run(targetId);
+        db.prepare('DELETE FROM barbers WHERE id = ?').run(targetId);
+        return sendJson(res, 200, { ok: true });
+      }
+
       return sendJson(res, 404, { ok: false, error: 'Rota da API não encontrada.' });
     }
 
