@@ -140,25 +140,37 @@ function seedBarber(shop, barber, instagram, accessKey, services) {
   return barberId;
 }
 
+// Serviços do Carlos — os mesmos vão para o Guilherme, tudo igual.
+const SEED_SERVICES = [
+  { name: 'Degradê', price_cents: 4500, duration_min: 40 },
+  { name: 'Social', price_cents: 4500, duration_min: 20 },
+  { name: 'Barba', price_cents: 4000, duration_min: 20 },
+  { name: 'Nevou', price_cents: 15000, duration_min: 100 },
+  { name: 'Platinado', price_cents: 15000, duration_min: 100 },
+  { name: 'Sobrancelha', price_cents: 1500, duration_min: 10 },
+  { name: 'Pigmentação', price_cents: 4000, duration_min: 30 },
+  { name: 'Limpeza de pele', price_cents: 2000, duration_min: 15 },
+];
+function seedHolidays(barberId) {
+  // Feriados com horário especial 10:00–14:00 (regra do Carlos, 07/12/2026)
+  // Exceção: Natal 25/12/2026 não abre — fechado
+  const hol = db.prepare('INSERT OR REPLACE INTO holidays (barber_id, date, open, start_time, end_time) VALUES (?, ?, ?, ?, ?)');
+  hol.run(barberId, '2026-12-25', 0, '00:00', '00:00'); // Natal — fechado
+  hol.run(barberId, '2027-01-01', 1, '10:00', '14:00'); // Ano Novo — feriado 10:00–14:00
+}
 // Semente: Inspired Barber é a primeira barbearia do app (Carlos, @carlosh_s.g).
+// O Guilherme entra com os mesmos serviços, horários e feriados — tudo igual
+// ao Carlos — quando a variável SEED_GUILHERME_ACCESS_KEY estiver definida.
 if (db.prepare('SELECT COUNT(*) AS n FROM barbers').get().n === 0) {
   const seedKey = process.env.SEED_CARLIN_ACCESS_KEY || randomKey();
-  const id = seedBarber('Inspired Barber', 'Carlos', 'carlosh_s.g', seedKey, [
-    { name: 'Degradê', price_cents: 4500, duration_min: 40 },
-    { name: 'Social', price_cents: 4500, duration_min: 20 },
-    { name: 'Barba', price_cents: 4000, duration_min: 20 },
-    { name: 'Nevou', price_cents: 15000, duration_min: 100 },
-    { name: 'Platinado', price_cents: 15000, duration_min: 100 },
-    { name: 'Sobrancelha', price_cents: 1500, duration_min: 10 },
-    { name: 'Pigmentação', price_cents: 4000, duration_min: 30 },
-    { name: 'Limpeza de pele', price_cents: 2000, duration_min: 15 },
-  ]);
-  // Feriados com horário especial 10:00–14:00 (regra do Carlos, 07/12/2026)
-  // Exceção: Natal 25/12/2026 o Carlos não abre — fechado
-  const hol = db.prepare('INSERT OR REPLACE INTO holidays (barber_id, date, open, start_time, end_time) VALUES (?, ?, ?, ?, ?)');
-  hol.run(id, '2026-12-25', 0, '00:00', '00:00'); // Natal — fechado
-  hol.run(id, '2027-01-01', 1, '10:00', '14:00'); // Ano Novo — feriado 10:00–14:00
+  const id = seedBarber('Inspired Barber', 'Carlos', 'carlosh_s.g', seedKey, SEED_SERVICES);
+  seedHolidays(id);
   console.log(`[seed] Inspired Barber criada (id=${id}).`);
+  if (process.env.SEED_GUILHERME_ACCESS_KEY) {
+    const gid = seedBarber('Inspired Barber', 'Guilherme Fioravante', 'guilherme_fiorat', process.env.SEED_GUILHERME_ACCESS_KEY, SEED_SERVICES);
+    seedHolidays(gid);
+    console.log(`[seed] Guilherme criado (id=${gid}).`);
+  }
   console.log('[seed] Chave de acesso da Carlin (área do profissional): ' + seedKey);
   console.log('[seed] Para fixar a chave, defina a variável SEED_CARLIN_ACCESS_KEY antes do primeiro boot.');
 }
@@ -369,9 +381,9 @@ const server = http.createServer(async (req, res) => {
       // Perfil público de uma barbearia
       let m = p.match(/^\/api\/barbers\/(\d+)$/);
       if (req.method === 'GET' && m) {
-        const row = db.prepare('SELECT id, shop_name, barber_name, instagram FROM barbers WHERE id = ?').get(m[1]);
+        const row = db.prepare('SELECT id, shop_name, barber_name, instagram, pix_key FROM barbers WHERE id = ?').get(m[1]);
         if (!row) return sendJson(res, 404, { ok: false, error: 'Barbearia não encontrada.' });
-        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
+        return sendJson(res, 200, { ok: true, barber: { ...publicBarber(row), has_pix: !!row.pix_key, services: getServices(row.id), schedule: getSchedule(row.id), holidays: getHolidays(row.id) } });
       }
 
       // Cadastrar barbearia
@@ -421,6 +433,10 @@ const server = http.createServer(async (req, res) => {
       // quantity = quantos clientes (ex.: casal, 2 cortes): tempo e preço multiplicam.
       if (req.method === 'POST' && p === '/api/bookings') {
         const { barber_id, service_id, service_ids, date, start_time, client_name } = body;
+        // Forma de pagamento escolhida pelo cliente na hora de marcar:
+        // pix, dinheiro, débito ou crédito. Fica gravada na marcação e o
+        // caixa soma por forma de pagamento sem depender do barbeiro lembrar.
+        const payMethod = ['pix', 'dinheiro', 'debito', 'credito'].includes(body.payment_method) ? body.payment_method : null;
         const quantity = Math.min(4, Math.max(1, Number(body.quantity) || 1));
         const ids = Array.isArray(service_ids) && service_ids.length
           ? service_ids.map((x) => Number(x)).filter((n) => Number.isFinite(n))
@@ -444,12 +460,14 @@ const server = http.createServer(async (req, res) => {
         let code = genCode();
         let bookingId = null;
         const barberRow = db.prepare('SELECT instagram, shop_name, pix_key FROM barbers WHERE id = ?').get(barber_id);
-        const paymentStatus = barberRow && barberRow.pix_key ? 'aguardando_pix' : 'sem_pix';
+        // Pix: fica aguardando e mostra o QR. Dinheiro/débito/crédito: o cliente
+        // paga na barbearia e o barbeiro dá baixa em "Recebido" na agenda.
+        const paymentStatus = (payMethod === 'pix' || !payMethod) && barberRow && barberRow.pix_key ? 'aguardando_pix' : 'sem_pix';
         for (let i = 0; i < 5; i++) {
           try {
             const r = db.prepare(
-              'INSERT INTO bookings (barber_id, service_id, client_name, date, start_time, end_time, code, quantity, payment_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            ).run(barber_id, ordered[0].id, String(client_name).trim(), date, start_time, endTime, code, quantity, paymentStatus);
+              'INSERT INTO bookings (barber_id, service_id, client_name, date, start_time, end_time, code, quantity, payment_status, payment_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            ).run(barber_id, ordered[0].id, String(client_name).trim(), date, start_time, endTime, code, quantity, paymentStatus, payMethod);
             bookingId = Number(r.lastInsertRowid);
             break;
           } catch (e) {
@@ -460,10 +478,11 @@ const server = http.createServer(async (req, res) => {
         const linkStmt = db.prepare('INSERT INTO booking_services (booking_id, service_id) VALUES (?, ?)');
         for (const s of ordered) linkStmt.run(bookingId, s.id);
         const barber = barberRow;
-        // Pix simples: se o barbeiro cadastrou chave Pix, gera o código copia e cola.
+        // Pix simples: se o cliente escolheu Pix (ou não escolheu nada) e o
+        // barbeiro cadastrou chave Pix, gera o código copia e cola.
         // O barbeiro confirma o pagamento na mão, vendo o dinheiro cair no banco.
         let pix = null;
-        if (barber && barber.pix_key) {
+        if (barber && barber.pix_key && (!payMethod || payMethod === 'pix')) {
           pix = {
             key: barber.pix_key,
             amount_cents: totalPrice,
@@ -472,7 +491,7 @@ const server = http.createServer(async (req, res) => {
         }
         return sendJson(res, 201, {
           ok: true,
-          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: serviceNames, services: ordered, total_duration_min: totalDuration, total_price_cents: totalPrice, quantity, payment_status: paymentStatus },
+          booking: { code, date, start_time, end_time: endTime, client_name: String(client_name).trim(), service: serviceNames, services: ordered, total_duration_min: totalDuration, total_price_cents: totalPrice, quantity, payment_status: paymentStatus, payment_method: payMethod },
           barber: { instagram: barber.instagram, shop_name: barber.shop_name },
           pix,
         });
