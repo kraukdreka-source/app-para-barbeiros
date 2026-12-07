@@ -494,9 +494,20 @@ async function refreshPro() {
 }
 
 // ---------- Navegação ----------
+// "Sou barbeiro" é escondido dos clientes: só aparece para quem já entrou
+// como barbeiro neste aparelho, ou para quem abre o link secreto #pro.
+// Cadastro de barbeiro novo só pela tela de login do barbeiro (#pro).
+function isProAccess() {
+  return location.hash === '#pro' || new URLSearchParams(location.search).get('pro') === '1';
+}
+function updateProButton() {
+  if (session.get() || isProAccess()) $('#btn-pro').classList.remove('hidden');
+}
 $('#btn-my-booking').addEventListener('click', () => { $('#lookup-result').innerHTML = ''; show('#view-mine'); });
 $('#btn-pro').addEventListener('click', () => { session.get() ? openPro() : show('#view-login'); });
 $('#btn-register').addEventListener('click', () => show('#view-register'));
 $$('[data-back]').forEach((b) => b.addEventListener('click', () => show('#view-home')));
 
 loadHome().catch((e) => { $('#barber-list').innerHTML = `<p style="color:#ff6b6b">${esc(e.message)}</p>`; });
+updateProButton();
+if (isProAccess()) show('#view-login');
