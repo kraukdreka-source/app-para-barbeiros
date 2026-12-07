@@ -76,7 +76,8 @@ async function loadHome() {
 }
 
 // ---------- Agendamento ----------
-let booking = null; // { barber, serviceIds: [], date, slot }
+let booking = null; // { barber, serviceIds: [], quantity, date, slot }
+// quantity = quantos clientes na mesma marcação (ex.: casal, 2 cortes). Máx. 4.
 function nextOpenDay(barber) {
   for (let i = 0; i < 30; i++) {
     const iso = dateISO(i);
@@ -87,7 +88,7 @@ function nextOpenDay(barber) {
 }
 async function openBooking(barberId) {
   const data = await api(`/api/barbers/${barberId}`);
-  booking = { barber: data.barber, serviceIds: [], date: nextOpenDay(data.barber), slot: null };
+  booking = { barber: data.barber, serviceIds: [], quantity: 1, date: nextOpenDay(data.barber), slot: null };
   $('#book-shop').textContent = data.barber.shop_name;
   $('#book-barber').textContent = `${data.barber.barber_name} · @${data.barber.instagram}`;
   $('#book-error').textContent = '';
@@ -103,12 +104,22 @@ function selectedServices() {
 function renderServices() {
   const el = $('#book-services');
   const sel = selectedServices();
-  const totalMin = sel.reduce((a, s) => a + s.duration_min, 0);
-  const totalPrice = sel.reduce((a, s) => a + s.price_cents, 0);
+  const q = booking.quantity || 1;
+  const totalMin = sel.reduce((a, s) => a + s.duration_min, 0) * q;
+  const totalPrice = sel.reduce((a, s) => a + s.price_cents, 0) * q;
+  const qtyLabel = q === 1 ? '1 cliente' : `${q} clientes`;
   el.innerHTML = (booking.barber.services.map((s) =>
     `<span class="chip ${booking.serviceIds.includes(s.id) ? 'selected' : ''}" data-svc="${s.id}">${esc(s.name)} · ${s.duration_min} min · ${fmtBRL(s.price_cents)}</span>`
   ).join('') || '<p class="muted">Essa barbearia ainda não cadastrou serviços.</p>')
-  + (sel.length ? `<p class="muted" style="margin-top:8px">Selecionado: ${sel.map((s) => esc(s.name)).join(' + ')} — total ${totalMin} min · ${fmtBRL(totalPrice)}</p>` : '<p class="muted" style="margin-top:8px">Toque para escolher um ou mais serviços — ex.: cabelo + barba + sobrancelha.</p>');
+  + `<div style="flex-basis:100%;margin-top:10px">
+      <p class="muted" style="margin-bottom:6px">Quantos clientes? — às vezes vem mais de 1, ex.: um casal, 2 cortes. O tempo e o preço multiplicam.</p>
+      <div class="row" style="max-width:220px">
+        <button class="ghost small" id="qty-minus" type="button">−</button>
+        <span style="text-align:center;font-weight:700">${qtyLabel}</span>
+        <button class="ghost small" id="qty-plus" type="button">+</button>
+      </div>
+    </div>`
+  + (sel.length ? `<p class="muted" style="flex-basis:100%;margin-top:8px">Selecionado: ${sel.map((s) => esc(s.name)).join(' + ')} × ${q} — total ${totalMin} min · ${fmtBRL(totalPrice)}</p>` : '<p class="muted" style="flex-basis:100%;margin-top:8px">Toque para escolher um ou mais serviços — ex.: cabelo + barba + sobrancelha.</p>');
   el.querySelectorAll('[data-svc]').forEach((c) =>
     c.addEventListener('click', () => {
       const id = Number(c.dataset.svc);
@@ -120,6 +131,12 @@ function renderServices() {
       renderSlots();
     })
   );
+  $('#qty-minus').addEventListener('click', () => {
+    if (booking.quantity > 1) { booking.quantity--; booking.slot = null; renderServices(); renderSlots(); }
+  });
+  $('#qty-plus').addEventListener('click', () => {
+    if (booking.quantity < 4) { booking.quantity++; booking.slot = null; renderServices(); renderSlots(); }
+  });
 }
 function renderDays() {
   const el = $('#book-days');
@@ -151,7 +168,7 @@ async function renderSlots() {
   if (!booking.serviceIds.length) { el.innerHTML = '<p class="muted">Escolha um serviço primeiro.</p>'; return; }
   el.innerHTML = '<p class="muted">Carregando horários…</p>';
   try {
-    const data = await api(`/api/barbers/${booking.barber.id}/availability?service_ids=${booking.serviceIds.join(',')}&date=${booking.date}`);
+    const data = await api(`/api/barbers/${booking.barber.id}/availability?service_ids=${booking.serviceIds.join(',')}&date=${booking.date}&quantity=${booking.quantity || 1}`);
     if (!data.slots.length) { el.innerHTML = '<p class="muted">Nenhum horário livre nesse dia. Tente outro dia.</p>'; return; }
     el.innerHTML = data.slots.map((s) =>
       `<div class="slot ${booking.slot === s ? 'selected' : ''}" data-slot="${s}">${s}</div>`
@@ -173,15 +190,35 @@ $('#btn-confirm').addEventListener('click', async () => {
   try {
     const data = await api('/api/bookings', {
       method: 'POST',
-      body: JSON.stringify({ barber_id: booking.barber.id, service_ids: booking.serviceIds, date: booking.date, start_time: booking.slot, client_name: name }),
+      body: JSON.stringify({ barber_id: booking.barber.id, service_ids: booking.serviceIds, quantity: booking.quantity || 1, date: booking.date, start_time: booking.slot, client_name: name }),
     });
     const b = data.booking;
+    const qty = b.quantity || 1;
+    const qtyText = qty === 1 ? '1 cliente' : `${qty} clientes`;
     const svcNames = b.service || selectedServices().map((s) => s.name).join(' + ');
-    const totalPrice = b.total_price_cents ?? selectedServices().reduce((a, s) => a + s.price_cents, 0);
+    const totalPrice = b.total_price_cents ?? selectedServices().reduce((a, s) => a + s.price_cents, 0) * qty;
     $('#confirm-code').textContent = b.code;
     $('#confirm-details').textContent =
-      `${b.client_name} · ${svcNames} · ${fmtDateBR(b.date)} às ${b.start_time}–${b.end_time} · ${fmtBRL(totalPrice)} · ${booking.barber.shop_name}`;
-    const msg = `Oi! Marquei um horário na ${booking.barber.shop_name}: ${svcNames}, ${fmtDateBR(b.date)} às ${b.start_time}. Meu nome é ${b.client_name} e o código é ${b.code}.`;
+      `${b.client_name} · ${svcNames} × ${qty} (${qtyText}) · ${fmtDateBR(b.date)} às ${b.start_time}–${b.end_time} · ${fmtBRL(totalPrice)} · ${booking.barber.shop_name}`;
+    // Pix simples: mostra chave + código copia e cola, se o barbeiro cadastrou chave.
+    const pixBox = $('#confirm-pix');
+    if (data.pix) {
+      pixBox.classList.remove('hidden');
+      $('#confirm-pix-amount').textContent = `Total a pagar: ${fmtBRL(data.pix.amount_cents)}`;
+      $('#confirm-pix-key').textContent = data.pix.key;
+      $('#confirm-pix-code').textContent = data.pix.copy_paste;
+      $('#btn-copy-pix').onclick = async () => {
+        try { await navigator.clipboard.writeText(data.pix.copy_paste); $('#btn-copy-pix').textContent = 'Copiado!'; setTimeout(() => ($('#btn-copy-pix').textContent = 'Copiar código Pix'), 2000); }
+        catch { alert('Não consegui copiar automaticamente. Selecione o código e copie.'); }
+      };
+      $('#btn-copy-pix-key').onclick = async () => {
+        try { await navigator.clipboard.writeText(data.pix.key); $('#btn-copy-pix-key').textContent = 'Copiada!'; setTimeout(() => ($('#btn-copy-pix-key').textContent = 'Copiar chave Pix'), 2000); }
+        catch { alert('Não consegui copiar automaticamente. Selecione a chave e copie.'); }
+      };
+    } else {
+      pixBox.classList.add('hidden');
+    }
+    const msg = `Oi! Marquei um horário na ${booking.barber.shop_name}: ${svcNames} para ${qtyText}, ${fmtDateBR(b.date)} às ${b.start_time}. Meu nome é ${b.client_name} e o código é ${b.code}.${data.pix ? ` Vou pagar ${fmtBRL(data.pix.amount_cents)} no Pix.` : ''}`;
     $('#confirm-message').textContent = msg;
     $('#btn-direct').onclick = () => window.open(`https://ig.me/m/${data.barber.instagram}`, '_blank');
     $('#btn-copy').onclick = async () => {
@@ -204,8 +241,10 @@ $('#btn-lookup').addEventListener('click', async () => {
     const status = b.status === 'confirmada'
       ? '<span class="badge">Confirmada</span>'
       : '<span class="badge cancelada">Cancelada</span>';
+    const bQty = b.quantity || 1;
+    const payText = b.payment_status === 'pago' ? ' · Pix pago' : b.payment_status === 'aguardando_pix' ? ' · Pix aguardando pagamento' : '';
     out.innerHTML = `<div class="card" style="margin-top:10px">
-      <p><strong>${esc(b.client_name)}</strong> · ${esc(b.service_name)} · ${fmtBRL(b.price_cents)}</p>
+      <p><strong>${esc(b.client_name)}</strong> · ${esc(b.service_name)}${bQty > 1 ? ` × ${bQty} (${bQty} clientes)` : ''} · ${fmtBRL(b.price_cents)}${payText}</p>
       <p class="muted">${fmtDateBR(b.date)} às ${b.start_time} · ${esc(b.shop_name)} — ${esc(b.barber_name)} (@${esc(b.instagram)})</p>
       <p style="margin:8px 0">${status}</p>
       ${b.status === 'confirmada' ? '<button class="ghost" id="btn-cancel-mine">Cancelar marcação</button>' : ''}
@@ -300,14 +339,23 @@ async function renderAgenda() {
     bookings.forEach((b) => { (byDay[b.date] = byDay[b.date] || []).push(b); });
     el.innerHTML = Object.keys(byDay).sort().map((date) => `
       <h3>${WEEKDAYS_FULL[weekdayOf(date)]} — ${fmtDateBR(date)}</h3>
-      <table><tr><th>Horário</th><th>Cliente</th><th>Serviço</th><th>Código</th><th></th></tr>
+      <table><tr><th>Horário</th><th>Cliente</th><th>Serviço</th><th>Pix</th><th>Código</th><th></th></tr>
       ${byDay[date].map((b) => `<tr class="${b.status === 'cancelada' ? 'cancelada' : ''}">
-        <td>${b.start_time}</td><td>${esc(b.client_name)}</td><td>${esc(b.service_name)}</td><td>${b.code}</td>
-        <td>${b.status === 'confirmada' ? `<button class="ghost small" data-cancel="${b.id}">Cancelar</button>` : 'Cancelada'}</td>
+        <td>${b.start_time}</td><td>${esc(b.client_name)}</td><td>${esc(b.service_name)}${(b.quantity || 1) > 1 ? ` × ${b.quantity}` : ''}</td>
+        <td>${b.payment_status === 'pago' ? '<span class="badge">Pago</span>' : b.payment_status === 'aguardando_pix' ? '<span class="badge" style="background:#c8ff00;color:#0a0a0a">Aguardando Pix</span>' : '—'}</td>
+        <td>${b.code}</td>
+        <td>${b.status === 'confirmada' ? `${b.payment_status === 'aguardando_pix' ? `<button class="ghost small" data-pay="${b.id}">Confirmar pagamento</button> ` : ''}<button class="ghost small" data-cancel="${b.id}">Cancelar</button>` : 'Cancelada'}</td>
       </tr>`).join('')}</table>`).join('');
     el.querySelectorAll('[data-cancel]').forEach((btn) =>
       btn.addEventListener('click', async () => {
         await api(`/api/barbers/${s.barber_id}/bookings/${btn.dataset.cancel}/cancel`, { method: 'POST', headers: proHeaders() });
+        renderAgenda();
+      })
+    );
+    el.querySelectorAll('[data-pay]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        if (!confirm('Confirmar que o Pix caiu na sua conta?')) return;
+        await api(`/api/barbers/${s.barber_id}/bookings/${btn.dataset.pay}/pay`, { method: 'POST', headers: proHeaders() });
         renderAgenda();
       })
     );
@@ -401,6 +449,8 @@ function renderProProfile() {
     <label>Nome da barbearia</label><input id="prof-shop" value="${esc(b.shop_name)}">
     <label>Seu nome</label><input id="prof-barber" value="${esc(b.barber_name)}">
     <label>Instagram (sem @)</label><input id="prof-ig" value="${esc(b.instagram)}">
+    <label>Chave Pix (para receber pagamento)</label><input id="prof-pix" value="${esc(b.pix_key || '')}" placeholder="Ex.: telefone, e-mail ou chave aleatória">
+    <p class="muted">Se preencher, o cliente vê sua chave Pix e o código copia e cola depois de marcar — e você confirma o pagamento na mão quando o dinheiro cair. Use de preferência telefone, e-mail ou chave aleatória; evite CPF.</p>
     <div style="height:10px"></div>
     <button id="btn-save-prof">Salvar perfil</button>
     <h3>Trocar chave de acesso</h3>
@@ -411,7 +461,7 @@ function renderProProfile() {
     const s = session.get();
     await api(`/api/barbers/${s.barber_id}/profile`, {
       method: 'PUT', headers: proHeaders(),
-      body: JSON.stringify({ shop_name: $('#prof-shop').value.trim(), barber_name: $('#prof-barber').value.trim(), instagram: $('#prof-ig').value.trim() }),
+      body: JSON.stringify({ shop_name: $('#prof-shop').value.trim(), barber_name: $('#prof-barber').value.trim(), instagram: $('#prof-ig').value.trim(), pix_key: $('#prof-pix').value.trim() }),
     });
     await refreshPro();
     alert('Perfil salvo.');

@@ -40,7 +40,7 @@
       <h2 id="book-shop"></h2>
       <p class="muted" id="book-barber"></p>
       <h3>1. Escolha o serviço</h3>
-      <p class="muted">Pode escolher mais de um — ex.: cabelo + barba + sobrancelha. O tempo e o preço somam.</p>
+      <p class="muted">Pode escolher mais de um — ex.: cabelo + barba + sobrancelha. O tempo e o preço somam. Se vier mais de 1 cliente, escolha a quantidade — ex.: um casal, 2 cortes.</p>
       <div id="book-services" class="chips"></div>
       <h3>2. Escolha o dia</h3>
       <div id="book-days" class="daygrid"></div>
@@ -62,6 +62,18 @@
       <p class="muted">Guarde o código — é com ele que você consulta ou cancela a marcação.</p>
       <div class="code" id="confirm-code"></div>
       <p id="confirm-details" class="muted"></p>
+      <div id="confirm-pix" class="hidden">
+        <h3>Pagar com Pix</h3>
+        <p class="muted" id="confirm-pix-amount"></p>
+        <p class="muted">Chave Pix: <strong id="confirm-pix-key" style="color:var(--text)"></strong></p>
+        <label>Código Pix copia e cola — cole no app do seu banco:</label>
+        <div class="notice" id="confirm-pix-code" style="font-size:13px"></div>
+        <div class="row">
+          <button id="btn-copy-pix">Copiar código Pix</button>
+          <button class="ghost" id="btn-copy-pix-key">Copiar chave Pix</button>
+        </div>
+        <p class="muted" style="margin-top:8px">Depois de pagar, avise o barbeiro no Direct — ele confirma o pagamento quando o dinheiro cair na conta dele.</p>
+      </div>
       <h3>Avise o barbeiro no Direct</h3>
       <p class="muted">Copie a mensagem e envie no Instagram do barbeiro:</p>
       <div class="notice" id="confirm-message"></div>
